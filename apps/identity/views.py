@@ -19,7 +19,8 @@ from django.views.decorators.http import require_GET, require_POST
 from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
 
-from .models import AuthAuditEvent, AuthProvider, PasswordResetToken, Role, User
+from .authentication import is_privileged_user
+from .models import AuthAuditEvent, AuthProvider, PasswordResetToken, RevokedGatewaySession, Role, User
 
 RESET_TTL_MINUTES = 10
 MAX_RESET_ATTEMPTS = 5
@@ -208,6 +209,22 @@ def verify_credentials(request):
         )
         return JsonResponse({"error": "Invalid email/registration ID or password."}, status=401)
 
+    if is_privileged_user(user):
+        _audit(
+            "LOGIN_FAILED",
+            "denied",
+            user=user,
+            email_attempted=normalized_email,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Privileged staff account denied password sign-in; institutional SSO with MFA required.",
+        )
+        return JsonResponse(
+            {"error": "Staff, reviewer, committee, and administrator accounts must sign in using institutional SSO with MFA."},
+            status=403,
+        )
+
     user.last_login = timezone.now()
     user.last_login_ip = ip
     user.last_login_provider = AuthProvider.PASSWORD
@@ -252,14 +269,31 @@ def sync_oidc_user(request):
     tenant_id = (payload.get("tenant_id") or "lpu-main").strip() or "lpu-main"
     ip, ua = _client_meta(payload, request)
 
-    if not subject or not email:
-        return JsonResponse({"error": "OIDC subject and email are required."}, status=400)
+    if not subject or not email or not oidc_issuer:
+        return JsonResponse({"error": "OIDC issuer, subject, and email are required."}, status=400)
     if default_role not in Role.values:
         default_role = Role.STUDENT
 
     now = timezone.now()
     with transaction.atomic():
-        user = User.objects.filter(oidc_subject=subject).first() or User.objects.filter(email=email).first()
+        user = User.objects.filter(oidc_issuer=oidc_issuer, oidc_subject=subject).first()
+        if not user and User.objects.filter(email=email).exists():
+            _audit(
+                "OIDC_LINK_REQUIRED",
+                "denied",
+                email_attempted=email,
+                provider=AuthProvider.OIDC,
+                ip_address=ip,
+                user_agent=ua,
+                detail=f"Unlinked existing account matched email for issuer={oidc_issuer}. Explicit linking required.",
+            )
+            return JsonResponse(
+                {
+                    "error": "An existing account uses this email address and requires explicit SSO linking.",
+                    "link_required": True,
+                },
+                status=409,
+            )
         if user:
             if not user.is_active:
                 _audit(
@@ -278,7 +312,6 @@ def sync_oidc_user(request):
                 "last_login_provider",
                 "login_count",
                 "email_verified",
-                "oidc_issuer",
                 "oidc_groups",
                 "last_oidc_acr",
                 "last_oidc_auth_at",
@@ -289,8 +322,6 @@ def sync_oidc_user(request):
             user.last_login_provider = AuthProvider.OIDC
             user.login_count = (user.login_count or 0) + 1
             user.email_verified = True
-            if oidc_issuer:
-                user.oidc_issuer = oidc_issuer
             if oidc_groups:
                 user.oidc_groups = oidc_groups
             if oidc_acr:
@@ -309,12 +340,6 @@ def sync_oidc_user(request):
             if picture_url:
                 user.picture_url = picture_url
                 update_fields.append("picture_url")
-            if not user.oidc_subject:
-                user.oidc_subject = subject
-                update_fields.append("oidc_subject")
-            if user.has_usable_password() and user.auth_provider == AuthProvider.PASSWORD:
-                user.auth_provider = AuthProvider.HYBRID
-                update_fields.append("auth_provider")
             if full_name and not user.full_name:
                 user.full_name = full_name[:160]
                 update_fields.append("full_name")
@@ -359,6 +384,130 @@ def sync_oidc_user(request):
 @csrf_exempt
 @require_POST
 @require_internal_secret
+def link_oidc_account(request):
+    """Explicitly link an existing account to an OIDC (issuer, subject) pair."""
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    subject = (payload.get("sub") or "").strip()
+    oidc_issuer = (payload.get("iss") or "").strip()[:255]
+    email = (payload.get("email") or "").strip().lower()
+    password = payload.get("password") or ""
+    admin_verified = bool(payload.get("admin_verified", False))
+    ip, ua = _client_meta(payload, request)
+
+    if not subject or not oidc_issuer or not email:
+        return JsonResponse({"error": "OIDC issuer, subject, and email are required."}, status=400)
+
+    with transaction.atomic():
+        conflict = User.objects.filter(oidc_issuer=oidc_issuer, oidc_subject=subject).exclude(email=email).first()
+        if conflict:
+            return JsonResponse({"error": "This external identity is already bound to another account."}, status=409)
+
+        user = User.objects.select_for_update().filter(email=email, is_active=True).first()
+        if not user:
+            return JsonResponse({"error": "Active account not found for linking."}, status=404)
+
+        if user.oidc_subject and (user.oidc_issuer != oidc_issuer or user.oidc_subject != subject):
+            _audit(
+                "OIDC_LINK",
+                "denied",
+                user=user,
+                provider=AuthProvider.OIDC,
+                ip_address=ip,
+                user_agent=ua,
+                detail="Account already bound to a different OIDC identity.",
+            )
+            return JsonResponse({"error": "Account is already linked to a different SSO identity."}, status=409)
+
+        if not admin_verified:
+            if is_privileged_user(user):
+                return JsonResponse(
+                    {"error": "Privileged staff account linking requires institutional administrator verification."},
+                    status=403,
+                )
+            if not password or not user.check_password(password):
+                _audit(
+                    "OIDC_LINK",
+                    "failed",
+                    user=user,
+                    provider=AuthProvider.OIDC,
+                    ip_address=ip,
+                    user_agent=ua,
+                    detail="Password confirmation failed during OIDC account linking.",
+                )
+                return JsonResponse({"error": "Current password confirmation is invalid."}, status=401)
+
+        user.oidc_issuer = oidc_issuer
+        user.oidc_subject = subject
+        user.email_verified = True
+        if user.has_usable_password():
+            user.auth_provider = AuthProvider.HYBRID
+        user.save(update_fields=["oidc_issuer", "oidc_subject", "email_verified", "auth_provider", "updated_at"])
+        _audit(
+            "OIDC_LINK",
+            "success",
+            user=user,
+            provider=AuthProvider.OIDC,
+            ip_address=ip,
+            user_agent=ua,
+            detail=f"Explicitly linked OIDC identity (iss={oidc_issuer}).",
+        )
+
+    return JsonResponse({"linked": True, "user": user.to_claims()})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def record_gateway_logout(request):
+    """Revoke a gateway session ID (and optionally all prior user tokens) immediately."""
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    sid = (payload.get("sid") or "").strip()[:128]
+    user_id = (payload.get("user_id") or "").strip()
+    email = (payload.get("email") or "").strip().lower()
+    revoke_all = bool(payload.get("revoke_all", False))
+    ttl_seconds = int(payload.get("ttl_seconds") or 900)
+    ttl_seconds = max(60, min(ttl_seconds, 86400))
+    ip, ua = _client_meta(payload, request)
+
+    user = None
+    if user_id:
+        user = User.objects.filter(id=user_id).first()
+    if not user and email:
+        user = User.objects.filter(email=email).first()
+
+    now = timezone.now()
+    if sid:
+        RevokedGatewaySession.objects.filter(expires_at__lt=now).delete()
+        RevokedGatewaySession.objects.update_or_create(
+            sid=sid,
+            defaults={"user": user, "expires_at": now + timedelta(seconds=ttl_seconds)},
+        )
+    if revoke_all and user:
+        user.session_revoked_before = now
+        user.save(update_fields=["session_revoked_before", "updated_at"])
+
+    _audit(
+        "LOGOUT",
+        "success",
+        user=user,
+        email_attempted=email,
+        provider="session",
+        ip_address=ip,
+        user_agent=ua,
+        detail="Gateway session revoked across portals.",
+    )
+    return JsonResponse({"revoked": True})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
 def request_password_reset(request):
     payload, err = _json_body(request)
     if err:
@@ -385,6 +534,19 @@ def request_password_reset(request):
         )
         return JsonResponse({"issued": False})
 
+    if is_privileged_user(user):
+        _audit(
+            "PASSWORD_RESET_REQUEST",
+            "denied",
+            user=user,
+            email_attempted=user.email,
+            provider=AuthProvider.OIDC,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Privileged accounts must recover access through the institutional IdP.",
+        )
+        return JsonResponse({"issued": False})
+
     code = f"{secrets.randbelow(1_000_000):06d}"
     with transaction.atomic():
         PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(used_at=timezone.now())
@@ -408,16 +570,13 @@ def request_password_reset(request):
             provider=AuthProvider.PASSWORD,
             ip_address=ip,
             user_agent=ua,
-            detail="Recovery code issued.",
+            detail="Recovery code issued to durable notification outbox.",
         )
 
     return JsonResponse(
         {
             "issued": True,
             "outbox_id": str(outbox.id),
-            "email": user.email,
-            "name": user.full_name,
-            "code": code,
             "expires_minutes": RESET_TTL_MINUTES,
         }
     )
@@ -446,6 +605,21 @@ def confirm_password_reset(request):
             Q(email=email) | Q(reg_id=identifier.upper()),
             is_active=True,
         ).first()
+        if user and is_privileged_user(user):
+            _audit(
+                "PASSWORD_RESET_CONFIRM",
+                "denied",
+                user=user,
+                email_attempted=user.email,
+                provider=AuthProvider.OIDC,
+                ip_address=ip,
+                user_agent=ua,
+                detail="Privileged accounts cannot reset or bootstrap password authentication.",
+            )
+            return JsonResponse(
+                {"error": "Privileged staff accounts must recover access through the institutional IdP."},
+                status=403,
+            )
         token = (
             PasswordResetToken.objects.select_for_update()
             .filter(user=user, used_at__isnull=True, expires_at__gt=now)
@@ -486,11 +660,12 @@ def confirm_password_reset(request):
             return JsonResponse({"error": "The recovery code is invalid or expired."}, status=400)
 
         user.set_password(new_password)
+        user.session_revoked_before = now
         if user.auth_provider == AuthProvider.OIDC:
             user.auth_provider = AuthProvider.HYBRID
-            user.save(update_fields=["password", "auth_provider", "updated_at"])
+            user.save(update_fields=["password", "auth_provider", "session_revoked_before", "updated_at"])
         else:
-            user.save(update_fields=["password", "updated_at"])
+            user.save(update_fields=["password", "session_revoked_before", "updated_at"])
 
         token.used_at = now
         token.save(update_fields=["used_at"])

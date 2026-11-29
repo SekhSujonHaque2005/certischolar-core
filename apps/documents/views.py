@@ -13,7 +13,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from apps.evaluations.engine import evaluate_application
 from apps.evaluations.models import EvaluationRecord
-from apps.identity.authentication import require_roles
+from apps.identity.authentication import enforce_tenant_access, require_roles, scope_tenant
 from apps.identity.models import Role
 from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
@@ -71,7 +71,7 @@ def applications_collection(request):
         if user.role == Role.STUDENT:
             qs = Application.objects.filter(applicant=user).select_related("scheme")
         else:
-            qs = Application.objects.select_related("applicant", "scheme").all()
+            qs = scope_tenant(Application.objects.select_related("applicant", "scheme").all(), user)
             if status_filter := (request.GET.get("status") or "").strip():
                 qs = qs.filter(status=status_filter)
         return JsonResponse({"results": [app.to_dict(include_documents=True) for app in qs]})
@@ -136,6 +136,8 @@ def applications_collection(request):
 def application_detail(request, application_id):
     user = request.portal_user
     app = get_object_or_404(Application.objects.select_related("applicant", "scheme"), id=application_id)
+    if denied := enforce_tenant_access(user, app.applicant.tenant_id):
+        return denied
     if user.role == Role.STUDENT and app.applicant_id != user.id:
         return JsonResponse({"error": "Forbidden."}, status=403)
     data = app.to_dict(include_documents=True)
@@ -174,7 +176,9 @@ def upload_document(request):
     if mime_type not in ALLOWED_MIME_TYPES:
         return JsonResponse({"error": "Upload PDF, PNG, or JPEG documents only."}, status=400)
 
-    app = get_object_or_404(Application.objects.select_related("scheme"), id=application_id)
+    app = get_object_or_404(Application.objects.select_related("applicant", "scheme"), id=application_id)
+    if denied := enforce_tenant_access(request.portal_user, app.applicant.tenant_id):
+        return denied
     if user.role == Role.STUDENT and app.applicant_id != user.id:
         return JsonResponse({"error": "Forbidden."}, status=403)
 
@@ -214,7 +218,10 @@ def upload_document(request):
 @require_GET
 @require_roles(Role.REVIEWER, Role.COMMITTEE, Role.ADMIN)
 def reviewer_queue(request):
-    qs = Application.objects.exclude(status=ApplicationStatus.DRAFT).select_related("applicant", "scheme")
+    qs = scope_tenant(
+        Application.objects.exclude(status=ApplicationStatus.DRAFT).select_related("applicant", "scheme"),
+        request.portal_user,
+    )
     if status_filter := (request.GET.get("status") or "").strip():
         qs = qs.filter(status=status_filter)
     return JsonResponse({"results": [app.to_dict(include_documents=False) for app in qs]})
@@ -241,9 +248,11 @@ def correct_extracted_field(request, field_id):
         return JsonResponse({"error": "corrected_value and rationale are required."}, status=400)
 
     field = get_object_or_404(
-        ExtractedField.objects.select_related("document__application__scheme"), id=field_id
+        ExtractedField.objects.select_related("document__application__applicant", "document__application__scheme"), id=field_id
     )
     app = field.document.application
+    if denied := enforce_tenant_access(request.portal_user, app.applicant.tenant_id):
+        return denied
 
     with transaction.atomic():
         field.corrected_value = corrected_value
@@ -285,7 +294,9 @@ def reviewer_case_decision(request, application_id):
     if next_status not in allowed:
         return JsonResponse({"error": "Reviewer decision must be UNDER_REVIEW, NEEDS_REUPLOAD, or COMMITTEE_REVIEW."}, status=400)
 
-    app = get_object_or_404(Application.objects.select_related("scheme"), id=application_id)
+    app = get_object_or_404(Application.objects.select_related("applicant", "scheme"), id=application_id)
+    if denied := enforce_tenant_access(request.portal_user, app.applicant.tenant_id):
+        return denied
     app.status = next_status
     app.assigned_reviewer = request.portal_user
     if remarks:

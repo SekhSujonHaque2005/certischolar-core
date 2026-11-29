@@ -8,7 +8,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
 from apps.documents.models import Application, ApplicationStatus
-from apps.identity.authentication import require_roles
+from apps.identity.authentication import enforce_tenant_access, require_roles, scope_tenant
 from apps.identity.models import Role
 from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
@@ -42,7 +42,10 @@ def _vote_summary(app: Application) -> dict:
 @require_roles(Role.COMMITTEE, Role.ADMIN)
 def committee_cases(request):
     status_filter = (request.GET.get("status") or ApplicationStatus.COMMITTEE_REVIEW).strip().upper()
-    qs = Application.objects.filter(status=status_filter).select_related("applicant", "scheme")
+    qs = scope_tenant(
+        Application.objects.filter(status=status_filter).select_related("applicant", "scheme"),
+        request.portal_user,
+    )
     results = []
     for app in qs:
         row = app.to_dict(include_documents=True)
@@ -66,6 +69,8 @@ def record_committee_vote(request, application_id):
         return JsonResponse({"error": "decision must be APPROVE, REJECT, or DEFER."}, status=400)
 
     app = get_object_or_404(Application.objects.select_related("applicant", "scheme"), id=application_id)
+    if denied := enforce_tenant_access(request.portal_user, app.applicant.tenant_id):
+        return denied
     if app.status not in {
         ApplicationStatus.COMMITTEE_REVIEW,
         ApplicationStatus.ELIGIBILITY_PENDING,
@@ -124,4 +129,6 @@ def list_passports(request):
     qs = ScholarPassport.objects.select_related("application__applicant", "application__scheme")
     if user.role == Role.STUDENT:
         qs = qs.filter(application__applicant=user)
+    else:
+        qs = scope_tenant(qs, user, field="application__applicant__tenant_id")
     return JsonResponse({"results": [p.to_dict() for p in qs], "count": qs.count()})

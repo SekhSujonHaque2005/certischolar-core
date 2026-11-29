@@ -9,7 +9,14 @@ from functools import wraps
 from django.conf import settings
 from django.http import JsonResponse
 
-from .models import User
+from .models import RevokedGatewaySession, Role, User
+
+STAFF_ROLES = {Role.REVIEWER, Role.COMMITTEE, Role.ADMIN}
+
+
+def is_privileged_user(user: User) -> bool:
+    """Return True if the account holds elevated reviewer, committee, or admin privileges."""
+    return bool(user.role in STAFF_ROLES or user.is_staff or user.is_superuser)
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -21,25 +28,28 @@ def _b64url_decode(raw: str) -> bytes:
     return base64.urlsafe_b64decode(raw + padding)
 
 
-def encode_hs256_jwt(user: User, secret: str, ttl_seconds: int = 3600) -> str:
+def encode_hs256_jwt(user: User, secret: str, ttl_seconds: int = 3600, *, sid: str = "", acr: str = "", auth_time: int = 0) -> str:
     now = int(time.time())
     header = _b64url_encode(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
-    payload = _b64url_encode(
-        json.dumps(
-            {
-                "sub": str(user.id),
-                "user_id": str(user.id),
-                "tenant_id": user.tenant_id,
-                "email": user.email,
-                "name": user.full_name,
-                "primary_role": user.role,
-                "roles": [user.role],
-                "iat": now,
-                "exp": now + ttl_seconds,
-            },
-            separators=(",", ":"),
-        ).encode()
-    )
+    payload_obj = {
+        "sub": str(user.id),
+        "user_id": str(user.id),
+        "tenant_id": user.tenant_id,
+        "email": user.email,
+        "name": user.full_name,
+        "primary_role": user.role,
+        "roles": [user.role],
+        "iat": now,
+        "exp": now + ttl_seconds,
+    }
+    if sid:
+        payload_obj["sid"] = sid
+    if acr or user.last_oidc_acr:
+        payload_obj["acr"] = acr or user.last_oidc_acr
+    if auth_time or user.last_oidc_auth_at:
+        payload_obj["auth_time"] = auth_time or int(user.last_oidc_auth_at.timestamp())
+
+    payload = _b64url_encode(json.dumps(payload_obj, separators=(",", ":")).encode())
     signing_input = f"{header}.{payload}".encode("ascii")
     sig = _b64url_encode(hmac.new(secret.encode("utf-8"), signing_input, hashlib.sha256).digest())
     return f"{header}.{payload}.{sig}"
@@ -78,16 +88,50 @@ def resolve_portal_user(request) -> User | None:
         return None
 
     user_id = (claims.get("user_id") or claims.get("sub") or "").strip()
-    email = (claims.get("email") or "").strip().lower()
-    user = None
-    if user_id:
-        try:
-            user = User.objects.filter(id=user_id, is_active=True).first()
-        except Exception:
-            user = None
-    if not user and email:
-        user = User.objects.filter(email=email, is_active=True).first()
+    if not user_id:
+        return None
+    try:
+        user = User.objects.filter(id=user_id, is_active=True).first()
+    except Exception:
+        return None
+    if not user:
+        return None
+
+    token_tenant = (claims.get("tenant_id") or "").strip()
+    if not token_tenant or token_tenant != user.tenant_id:
+        return None
+
+    iat = int(claims.get("iat") or 0)
+    if user.session_revoked_before and iat < int(user.session_revoked_before.timestamp()):
+        return None
+
+    sid = (claims.get("sid") or "").strip()
+    if sid and RevokedGatewaySession.objects.filter(sid=sid).exists():
+        return None
+
+    if is_privileged_user(user):
+        token_acr = (claims.get("acr") or "").strip()
+        required_acr = (getattr(settings, "OIDC_REQUIRED_ACR", "") or "").strip()
+        if not token_acr or (required_acr and token_acr != required_acr):
+            return None
+
     return user
+
+
+def scope_tenant(queryset, user: User, field: str = "applicant__tenant_id"):
+    """Restrict portal queries to the caller's tenant unless superuser."""
+    if getattr(user, "is_superuser", False):
+        return queryset
+    return queryset.filter(**{field: user.tenant_id})
+
+
+def enforce_tenant_access(user: User, owner_tenant_id: str) -> JsonResponse | None:
+    """Return a 403 JSON error if a non-superuser accesses another tenant's record."""
+    if getattr(user, "is_superuser", False):
+        return None
+    if owner_tenant_id != user.tenant_id:
+        return JsonResponse({"error": "Cross-tenant access denied."}, status=403)
+    return None
 
 
 def require_roles(*allowed_roles: str):

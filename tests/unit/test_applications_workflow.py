@@ -25,13 +25,25 @@ def test_end_to_end_application_review_and_committee_quorum(client):
         email="scholar@lpu.in", full_name="Riya Verma", reg_id="12204001", role=Role.STUDENT, password="Pass!2026"
     )
     reviewer = User.objects.create_user(
-        email="verifier@lpu.in", full_name="Officer Rao", role=Role.REVIEWER, password="Pass!2026"
+        email="verifier@lpu.in",
+        full_name="Officer Rao",
+        role=Role.REVIEWER,
+        password=None,
+        last_oidc_acr="cs-loa2",
     )
     dean1 = User.objects.create_user(
-        email="dean1@lpu.in", full_name="Dean One", role=Role.COMMITTEE, password="Pass!2026"
+        email="dean1@lpu.in",
+        full_name="Dean One",
+        role=Role.COMMITTEE,
+        password=None,
+        last_oidc_acr="cs-loa2",
     )
     dean2 = User.objects.create_user(
-        email="dean2@lpu.in", full_name="Dean Two", role=Role.COMMITTEE, password="Pass!2026"
+        email="dean2@lpu.in",
+        full_name="Dean Two",
+        role=Role.COMMITTEE,
+        password=None,
+        last_oidc_acr="cs-loa2",
     )
 
     # Unauthenticated request is rejected.

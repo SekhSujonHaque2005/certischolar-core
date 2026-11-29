@@ -6,6 +6,7 @@ from datetime import timedelta
 import redis
 from django.conf import settings
 from django.db import transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from .models import EmailOutbox
@@ -150,3 +151,49 @@ def queue_email_notification(
 
     transaction.on_commit(lambda oid=row.id: publish_outbox_to_stream(oid))
     return row
+
+
+def replay_pending_outbox(*, batch_size: int = 50, stale_minutes: int = 2) -> dict[str, int]:
+    """Expire stale secret rows and republish pending/stuck outbox rows to Redis Streams."""
+    now = timezone.now()
+    stale_cutoff = now - timedelta(minutes=max(1, stale_minutes))
+
+    expired_qs = EmailOutbox.objects.filter(
+        status__in=[
+            EmailOutbox.STATUS_PENDING,
+            EmailOutbox.STATUS_PUBLISHED,
+            EmailOutbox.STATUS_IN_FLIGHT,
+            EmailOutbox.STATUS_RETRYING,
+        ],
+        expires_at__isnull=False,
+        expires_at__lte=now,
+    )
+    expired_count = 0
+    for row in expired_qs[:batch_size]:
+        row.status = EmailOutbox.STATUS_FAILED
+        row.failure_reason = "Secret expired before stream dispatch."
+        row.encrypted_secret = None
+        row.save(update_fields=["status", "failure_reason", "encrypted_secret", "updated_at"])
+        expired_count += 1
+
+    candidates = EmailOutbox.objects.filter(
+        Q(status=EmailOutbox.STATUS_PENDING)
+        | Q(
+            status__in=[EmailOutbox.STATUS_PUBLISHED, EmailOutbox.STATUS_IN_FLIGHT],
+            last_published_at__lt=stale_cutoff,
+        )
+        | Q(
+            status__in=[EmailOutbox.STATUS_PUBLISHED, EmailOutbox.STATUS_IN_FLIGHT],
+            last_published_at__isnull=True,
+            created_at__lt=stale_cutoff,
+        )
+    ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now)).order_by("created_at")[:batch_size]
+
+    checked = 0
+    republished = 0
+    for row in candidates:
+        checked += 1
+        if publish_outbox_to_stream(row.id):
+            republished += 1
+
+    return {"checked": checked, "republished": republished, "expired": expired_count}

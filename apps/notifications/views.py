@@ -14,7 +14,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from .models import EmailOutbox
-from .publisher import get_redis_client
+from .publisher import get_redis_client, replay_pending_outbox
 from .state_machine import can_transition
 
 
@@ -184,3 +184,18 @@ def resend_webhook(request):
             failure_reason=f"Resend webhook: {event_type}",
         )
     return JsonResponse({"ok": True})
+
+
+@csrf_exempt
+@require_POST
+@require_engine_secret
+def trigger_outbox_replay(request):
+    """Republish pending or stale outbox records after a Redis or worker outage."""
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        data = {}
+    batch_size = max(1, min(int(data.get("batch_size") or 50), 200))
+    stale_minutes = max(1, int(data.get("stale_minutes") or 2))
+    summary = replay_pending_outbox(batch_size=batch_size, stale_minutes=stale_minutes)
+    return JsonResponse(summary)

@@ -64,7 +64,7 @@ class User(AbstractBaseUser, PermissionsMixin):
         max_length=24, choices=AuthProvider.choices, default=AuthProvider.PASSWORD
     )
     oidc_issuer = models.CharField(max_length=255, blank=True)
-    oidc_subject = models.CharField(max_length=255, unique=True, null=True, blank=True)
+    oidc_subject = models.CharField(max_length=255, null=True, blank=True, db_index=True)
     oidc_groups = models.JSONField(default=list, blank=True)
     last_oidc_acr = models.CharField(max_length=120, blank=True)
     last_oidc_auth_at = models.DateTimeField(null=True, blank=True)
@@ -74,6 +74,7 @@ class User(AbstractBaseUser, PermissionsMixin):
     admin_notes = models.TextField(blank=True)
     tenant_id = models.CharField(max_length=64, default="lpu-main")
     email_verified = models.BooleanField(default=False)
+    session_revoked_before = models.DateTimeField(null=True, blank=True)
     is_active = models.BooleanField(default=True)
     is_staff = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
@@ -86,6 +87,13 @@ class User(AbstractBaseUser, PermissionsMixin):
 
     class Meta:
         ordering = ["-created_at"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["oidc_issuer", "oidc_subject"],
+                condition=models.Q(oidc_subject__isnull=False) & ~models.Q(oidc_issuer=""),
+                name="uniq_identity_oidc_issuer_sub",
+            )
+        ]
 
     def save(self, *args, **kwargs):
         self.email = (self.email or "").strip().lower()
@@ -105,6 +113,8 @@ class User(AbstractBaseUser, PermissionsMixin):
             "roles": [self.role],
             "auth_provider": self.auth_provider,
             "email_verified": self.email_verified,
+            "acr": self.last_oidc_acr,
+            "auth_time": int(self.last_oidc_auth_at.timestamp()) if self.last_oidc_auth_at else 0,
         }
 
     def __str__(self) -> str:
@@ -154,3 +164,18 @@ class AuthAuditEvent(models.Model):
     def __str__(self) -> str:
         actor = self.user.email if self.user_id else (self.email_attempted or "anonymous")
         return f"[{self.created_at:%Y-%m-%d %H:%M}] {self.event_type} ({self.outcome}) - {actor}"
+
+
+class RevokedGatewaySession(models.Model):
+    """Stores revoked gateway session IDs until their maximum lifetime expires."""
+
+    sid = models.CharField(max_length=128, primary_key=True)
+    user = models.ForeignKey(User, null=True, blank=True, on_delete=models.CASCADE, related_name="revoked_sessions")
+    revoked_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        ordering = ["-revoked_at"]
+
+    def __str__(self) -> str:
+        return f"RevokedSession({self.sid[:12]}...)"

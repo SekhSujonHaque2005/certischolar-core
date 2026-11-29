@@ -123,3 +123,44 @@ def test_notifications_admin_renders(client):
     )
     client.force_login(admin_user)
     assert client.get("/admin/notifications/emailoutbox/").status_code == 200
+
+
+@pytest.mark.django_db
+@override_settings(INTERNAL_ENGINE_SECRET="engine-secret-test")
+def test_outbox_replay_expires_overdue_and_republishes_pending(client, monkeypatch):
+    overdue = queue_email_notification(
+        to_email="old@lpu.in",
+        template_name="password_reset",
+        secret="998877",
+        ttl_minutes=5,
+    )
+    EmailOutbox.objects.filter(id=overdue.id).update(expires_at=timezone.now() - timedelta(minutes=2))
+
+    pending = queue_email_notification(
+        to_email="pending@lpu.in",
+        template_name="application_submitted",
+        scheme_title="LPU Merit",
+    )
+
+    republished_ids = []
+
+    def fake_publish(outbox_id):
+        republished_ids.append(str(outbox_id))
+        return True
+
+    monkeypatch.setattr("apps.notifications.publisher.publish_outbox_to_stream", fake_publish)
+
+    res = client.post(
+        "/internal/v1/notify/outbox/replay/",
+        data=json.dumps({}),
+        content_type="application/json",
+        **ENGINE_HEADERS,
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["expired"] == 1
+    assert data["republished"] == 1
+    assert str(pending.id) in republished_ids
+    overdue.refresh_from_db()
+    assert overdue.status == EmailOutbox.STATUS_FAILED
+    assert overdue.encrypted_secret is None

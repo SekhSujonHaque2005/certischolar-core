@@ -3,7 +3,9 @@ import json
 import pytest
 from django.test import override_settings
 
+from apps.identity.authentication import encode_hs256_jwt
 from apps.identity.models import AuthAuditEvent, AuthProvider, Role, User
+from apps.notifications.models import EmailOutbox
 
 
 INTERNAL_HEADERS = {"HTTP_X_INTERNAL_SECRET": "test-gateway-secret"}
@@ -73,7 +75,7 @@ def test_register_prevents_role_escalation_and_verifies_by_email_or_reg_id(clien
 
 @pytest.mark.django_db
 @override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
-def test_oidc_sync_preserves_django_admin_role_assignment(client):
+def test_oidc_sync_requires_explicit_linking_and_preserves_role(client):
     user = User.objects.create_user(
         email="dean@lpu.co.in",
         full_name="Dean Singh",
@@ -82,6 +84,42 @@ def test_oidc_sync_preserves_django_admin_role_assignment(client):
         password="InitialPassword123",
     )
 
+    # Unlinked existing email must be rejected instead of silently merging accounts.
+    unlinked = client.post(
+        "/internal/v1/auth/oidc-sync",
+        data=json.dumps(
+            {
+                "sub": "google-oauth2|998877",
+                "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
+                "email": "dean@lpu.co.in",
+                "acr": "cs-loa2",
+                "groups": ["cs-committee"],
+                "primary_role": "student",
+            }
+        ),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert unlinked.status_code == 409
+    assert unlinked.json()["link_required"] is True
+
+    # Explicit admin-verified linking binds (iss, sub) to the existing staff account.
+    linked = client.post(
+        "/internal/v1/auth/oidc-link",
+        data=json.dumps(
+            {
+                "sub": "google-oauth2|998877",
+                "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
+                "email": "dean@lpu.co.in",
+                "admin_verified": True,
+            }
+        ),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert linked.status_code == 200
+
+    # Subsequent OIDC login matches (iss, sub) strictly and preserves COMMITTEE role.
     sync = client.post(
         "/internal/v1/auth/oidc-sync",
         data=json.dumps(
@@ -108,6 +146,7 @@ def test_oidc_sync_preserves_django_admin_role_assignment(client):
     assert synced["primary_role"] == Role.COMMITTEE
     user.refresh_from_db()
     assert user.auth_provider == AuthProvider.HYBRID
+    assert user.oidc_issuer == "https://dev-vqhtmrytsmj51pfp.us.auth0.com/"
     assert user.oidc_subject == "google-oauth2|998877"
     assert user.given_name == "Dean"
     assert user.picture_url == "https://example.com/dean.png"
@@ -132,7 +171,11 @@ def test_password_reset_flow_and_attempt_lockout(client):
         **INTERNAL_HEADERS,
     )
     assert req.status_code == 200
-    code = req.json()["code"]
+    body = req.json()
+    assert body["issued"] is True
+    assert "code" not in body
+    outbox = EmailOutbox.objects.get(id=body["outbox_id"])
+    code = outbox.get_secret()
     assert len(code) == 6
 
     bad = client.post(
@@ -162,6 +205,75 @@ def test_password_reset_flow_and_attempt_lockout(client):
         **INTERNAL_HEADERS,
     )
     assert verify.status_code == 200
+
+
+@pytest.mark.django_db
+@override_settings(
+    CORE_INTERNAL_SECRET="test-gateway-secret",
+    AUTH_JWT_SECRET="portal-jwt-test-secret",
+    OIDC_REQUIRED_ACR="cs-loa2",
+)
+def test_staff_mfa_enforced_and_gateway_session_revocation(client):
+    reviewer = User.objects.create_user(
+        email="rev@lpu.co.in",
+        full_name="Reviewer One",
+        role=Role.REVIEWER,
+        password="StaffPassword123",
+    )
+
+    # Privileged staff cannot sign in with password or trigger password recovery.
+    pw_attempt = client.post(
+        "/internal/v1/auth/verify",
+        data=json.dumps({"identifier": "rev@lpu.co.in", "password": "StaffPassword123"}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert pw_attempt.status_code == 403
+
+    reset_attempt = client.post(
+        "/internal/v1/auth/password-reset/request",
+        data=json.dumps({"identifier": "rev@lpu.co.in"}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert reset_attempt.status_code == 200
+    assert reset_attempt.json()["issued"] is False
+
+    # Bearer JWT without required staff ACR is rejected on reviewer portal routes.
+    weak_jwt = encode_hs256_jwt(reviewer, "portal-jwt-test-secret", sid="sid-weak")
+    assert (
+        client.get(
+            "/api/v1/reviewer/cases/",
+            HTTP_AUTHORIZATION=f"Bearer {weak_jwt}",
+        ).status_code
+        == 401
+    )
+
+    # Bearer JWT with matching ACR succeeds until gateway logout revokes its sid.
+    strong_jwt = encode_hs256_jwt(reviewer, "portal-jwt-test-secret", sid="sid-strong", acr="cs-loa2", auth_time=1764430000)
+    assert (
+        client.get(
+            "/api/v1/reviewer/cases/",
+            HTTP_AUTHORIZATION=f"Bearer {strong_jwt}",
+        ).status_code
+        == 200
+    )
+
+    logout_res = client.post(
+        "/internal/v1/auth/logout",
+        data=json.dumps({"sid": "sid-strong", "user_id": str(reviewer.id), "email": reviewer.email}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert logout_res.status_code == 200
+
+    assert (
+        client.get(
+            "/api/v1/reviewer/cases/",
+            HTTP_AUTHORIZATION=f"Bearer {strong_jwt}",
+        ).status_code
+        == 401
+    )
 
 
 @pytest.mark.django_db
