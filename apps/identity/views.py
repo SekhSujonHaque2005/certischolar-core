@@ -1,0 +1,456 @@
+"""Internal gateway API endpoints bridging certischolar-auth to Django DB and Admin."""
+import hashlib
+import hmac
+import json
+import secrets
+from datetime import timedelta
+from functools import wraps
+
+from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
+from django.db import IntegrityError, connection, transaction
+from django.db.models import Q
+from django.http import JsonResponse
+from django.utils import timezone
+from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.http import require_GET, require_POST
+
+from .models import AuthAuditEvent, AuthProvider, PasswordResetToken, Role, User
+
+RESET_TTL_MINUTES = 10
+MAX_RESET_ATTEMPTS = 5
+SELF_SIGNUP_ROLES = {Role.STUDENT, Role.AGENCY}
+
+
+def _hash_code(code: str) -> str:
+    return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
+
+
+def _audit(
+    event_type: str,
+    outcome: str,
+    *,
+    user: User | None = None,
+    email_attempted: str = "",
+    role: str = "",
+    provider: str = "",
+    ip_address: str | None = None,
+    user_agent: str = "",
+    detail: str = "",
+) -> None:
+    AuthAuditEvent.objects.create(
+        event_type=event_type,
+        outcome=outcome,
+        user=user,
+        email_attempted=(email_attempted or (user.email if user else ""))[:254],
+        role=(role or (user.role if user else ""))[:24],
+        provider=provider[:24],
+        ip_address=ip_address or None,
+        user_agent=(user_agent or "")[:300],
+        detail=detail[:500],
+    )
+
+
+def _json_body(request) -> tuple[dict | None, JsonResponse | None]:
+    try:
+        data = json.loads(request.body.decode("utf-8") or "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None, JsonResponse({"error": "Invalid JSON payload."}, status=400)
+    if not isinstance(data, dict):
+        return None, JsonResponse({"error": "JSON object required."}, status=400)
+    return data, None
+
+
+def _client_meta(payload: dict, request) -> tuple[str | None, str]:
+    ip = (payload.get("client_ip") or "").strip() or None
+    if not ip:
+        forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
+        ip = (forwarded.split(",")[0].strip() if forwarded else request.META.get("REMOTE_ADDR")) or None
+    ua = (payload.get("user_agent") or request.META.get("HTTP_USER_AGENT") or "").strip()
+    return ip, ua
+
+
+def require_internal_secret(view_fn):
+    @wraps(view_fn)
+    def wrapped(request, *args, **kwargs):
+        expected = settings.CORE_INTERNAL_SECRET
+        if not expected:
+            return JsonResponse({"error": "Gateway secret is not configured."}, status=503)
+        provided = request.headers.get("X-Internal-Secret", "")
+        if not provided or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
+            return JsonResponse({"error": "Forbidden."}, status=403)
+        return view_fn(request, *args, **kwargs)
+
+    return wrapped
+
+
+@require_GET
+def healthz(request):
+    return JsonResponse(
+        {
+            "status": "UP",
+            "service": "certischolar-core",
+            "timestamp": timezone.now().isoformat(),
+        }
+    )
+
+
+@require_GET
+def readyz(request):
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+    except Exception:
+        return JsonResponse({"ready": False}, status=503)
+    return JsonResponse({"ready": True})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def register_account(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    email = (payload.get("email") or "").strip().lower()
+    full_name = (payload.get("name") or "").strip()
+    reg_id = (payload.get("reg_id") or "").strip().upper() or None
+    password = payload.get("password") or ""
+    requested_role = (payload.get("role") or Role.STUDENT).strip().lower()
+    ip, ua = _client_meta(payload, request)
+
+    if not email or not full_name or len(password) < 8:
+        return JsonResponse({"error": "Valid email, full name, and 8+ character password are required."}, status=400)
+    try:
+        validate_email(email)
+    except ValidationError:
+        return JsonResponse({"error": "Enter a valid email address."}, status=400)
+
+    # Prevent privilege escalation on public self-registration; privileged roles are assigned in Django Admin.
+    role = requested_role if requested_role in SELF_SIGNUP_ROLES else Role.STUDENT
+
+    try:
+        with transaction.atomic():
+            user = User.objects.create_user(
+                email=email,
+                password=password,
+                full_name=full_name,
+                reg_id=reg_id,
+                role=role,
+                auth_provider=AuthProvider.PASSWORD,
+                email_verified=False,
+            )
+            _audit(
+                "REGISTER",
+                "success",
+                user=user,
+                provider=AuthProvider.PASSWORD,
+                ip_address=ip,
+                user_agent=ua,
+                detail="Account registered via auth gateway.",
+            )
+    except IntegrityError:
+        _audit(
+            "REGISTER",
+            "denied",
+            email_attempted=email,
+            role=role,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Duplicate email or registration ID.",
+        )
+        return JsonResponse({"error": "An account with that email or registration ID already exists."}, status=409)
+
+    return JsonResponse({"user": user.to_claims()}, status=201)
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def verify_credentials(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    identifier = (payload.get("identifier") or "").strip()
+    password = payload.get("password") or ""
+    ip, ua = _client_meta(payload, request)
+
+    if not identifier or not password:
+        return JsonResponse({"error": "Identifier and password are required."}, status=400)
+
+    normalized_email = identifier.lower()
+    normalized_reg = identifier.upper()
+    user = User.objects.filter(Q(email=normalized_email) | Q(reg_id=normalized_reg)).first()
+
+    if not user or not user.is_active or not user.check_password(password):
+        _audit(
+            "LOGIN_FAILED",
+            "failed",
+            user=user,
+            email_attempted=normalized_email,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Invalid credentials or inactive account.",
+        )
+        return JsonResponse({"error": "Invalid email/registration ID or password."}, status=401)
+
+    user.last_login = timezone.now()
+    user.save(update_fields=["last_login", "updated_at"])
+    _audit(
+        "LOGIN_SUCCESS",
+        "success",
+        user=user,
+        provider=AuthProvider.PASSWORD,
+        ip_address=ip,
+        user_agent=ua,
+        detail="Password login succeeded.",
+    )
+    return JsonResponse({"user": user.to_claims()})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def sync_oidc_user(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    subject = (payload.get("sub") or "").strip()
+    email = (payload.get("email") or "").strip().lower()
+    full_name = (payload.get("name") or "").strip() or email.split("@")[0]
+    default_role = (payload.get("primary_role") or Role.STUDENT).strip().lower()
+    tenant_id = (payload.get("tenant_id") or "lpu-main").strip() or "lpu-main"
+    ip, ua = _client_meta(payload, request)
+
+    if not subject or not email:
+        return JsonResponse({"error": "OIDC subject and email are required."}, status=400)
+    if default_role not in Role.values:
+        default_role = Role.STUDENT
+
+    with transaction.atomic():
+        user = User.objects.filter(oidc_subject=subject).first() or User.objects.filter(email=email).first()
+        if user:
+            if not user.is_active:
+                _audit(
+                    "OIDC_LOGIN",
+                    "denied",
+                    user=user,
+                    provider=AuthProvider.OIDC,
+                    ip_address=ip,
+                    user_agent=ua,
+                    detail="Inactive user denied at OIDC callback.",
+                )
+                return JsonResponse({"error": "Account is deactivated."}, status=403)
+            update_fields = ["last_login", "email_verified", "updated_at"]
+            user.last_login = timezone.now()
+            user.email_verified = True
+            if not user.oidc_subject:
+                user.oidc_subject = subject
+                update_fields.append("oidc_subject")
+            if user.has_usable_password() and user.auth_provider == AuthProvider.PASSWORD:
+                user.auth_provider = AuthProvider.HYBRID
+                update_fields.append("auth_provider")
+            if full_name and not user.full_name:
+                user.full_name = full_name
+                update_fields.append("full_name")
+            user.save(update_fields=update_fields)
+        else:
+            user = User.objects.create_user(
+                email=email,
+                password=None,
+                full_name=full_name[:160],
+                role=default_role,
+                auth_provider=AuthProvider.OIDC,
+                oidc_subject=subject,
+                tenant_id=tenant_id[:64],
+                email_verified=True,
+                last_login=timezone.now(),
+            )
+
+        _audit(
+            "OIDC_LOGIN",
+            "success",
+            user=user,
+            provider=AuthProvider.OIDC,
+            ip_address=ip,
+            user_agent=ua,
+            detail="OIDC SSO login synchronized.",
+        )
+
+    return JsonResponse({"user": user.to_claims()})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def request_password_reset(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    email = (payload.get("email") or "").strip().lower()
+    ip, ua = _client_meta(payload, request)
+    if not email:
+        return JsonResponse({"error": "Email is required."}, status=400)
+
+    user = User.objects.filter(email=email, is_active=True).first()
+    if not user:
+        _audit(
+            "PASSWORD_RESET_REQUEST",
+            "denied",
+            email_attempted=email,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Reset requested for unknown or inactive email.",
+        )
+        return JsonResponse({"issued": False})
+
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    with transaction.atomic():
+        PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(used_at=timezone.now())
+        PasswordResetToken.objects.create(
+            user=user,
+            code_hash=_hash_code(code),
+            expires_at=timezone.now() + timedelta(minutes=RESET_TTL_MINUTES),
+        )
+        _audit(
+            "PASSWORD_RESET_REQUEST",
+            "success",
+            user=user,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Recovery code issued.",
+        )
+
+    return JsonResponse(
+        {
+            "issued": True,
+            "email": user.email,
+            "name": user.full_name,
+            "code": code,
+            "expires_minutes": RESET_TTL_MINUTES,
+        }
+    )
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def confirm_password_reset(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    email = (payload.get("email") or "").strip().lower()
+    code = (payload.get("code") or "").strip()
+    new_password = payload.get("new_password") or ""
+    ip, ua = _client_meta(payload, request)
+
+    if not email or not code or len(new_password) < 8:
+        return JsonResponse({"error": "Email, recovery code, and 8+ character password are required."}, status=400)
+
+    now = timezone.now()
+    with transaction.atomic():
+        user = User.objects.filter(email=email, is_active=True).first()
+        token = (
+            PasswordResetToken.objects.select_for_update()
+            .filter(user=user, used_at__isnull=True, expires_at__gt=now)
+            .first()
+            if user
+            else None
+        )
+        if not token or token.attempts >= MAX_RESET_ATTEMPTS:
+            _audit(
+                "PASSWORD_RESET_CONFIRM",
+                "failed",
+                user=user,
+                email_attempted=email,
+                provider=AuthProvider.PASSWORD,
+                ip_address=ip,
+                user_agent=ua,
+                detail="Missing, expired, or locked reset token.",
+            )
+            return JsonResponse({"error": "The recovery code is invalid or expired."}, status=400)
+
+        if not hmac.compare_digest(token.code_hash, _hash_code(code)):
+            token.attempts += 1
+            if token.attempts >= MAX_RESET_ATTEMPTS:
+                token.used_at = now
+                token.save(update_fields=["attempts", "used_at"])
+            else:
+                token.save(update_fields=["attempts"])
+            _audit(
+                "PASSWORD_RESET_CONFIRM",
+                "failed",
+                user=user,
+                email_attempted=email,
+                provider=AuthProvider.PASSWORD,
+                ip_address=ip,
+                user_agent=ua,
+                detail="Incorrect recovery code attempt.",
+            )
+            return JsonResponse({"error": "The recovery code is invalid or expired."}, status=400)
+
+        user.set_password(new_password)
+        if user.auth_provider == AuthProvider.OIDC:
+            user.auth_provider = AuthProvider.HYBRID
+            user.save(update_fields=["password", "auth_provider", "updated_at"])
+        else:
+            user.save(update_fields=["password", "updated_at"])
+
+        token.used_at = now
+        token.save(update_fields=["used_at"])
+        _audit(
+            "PASSWORD_RESET_CONFIRM",
+            "success",
+            user=user,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Password updated via recovery code.",
+        )
+
+    return JsonResponse({"reset": True})
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def record_audit_event(request):
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    event_type = (payload.get("event_type") or "").strip().upper()
+    outcome = (payload.get("outcome") or "success").strip().lower()
+    email = (payload.get("email") or "").strip().lower()
+    role = (payload.get("role") or "").strip().lower()
+    provider = (payload.get("provider") or "").strip().lower()
+    detail = (payload.get("detail") or "").strip()
+    ip, ua = _client_meta(payload, request)
+
+    if not event_type:
+        return JsonResponse({"error": "event_type is required."}, status=400)
+
+    user = User.objects.filter(email=email).first() if email else None
+    _audit(
+        event_type[:48],
+        outcome[:24],
+        user=user,
+        email_attempted=email,
+        role=role,
+        provider=provider,
+        ip_address=ip,
+        user_agent=ua,
+        detail=detail,
+    )
+    return JsonResponse({"recorded": True}, status=201)

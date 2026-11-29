@@ -1,0 +1,12 @@
+from django.urls import path
+
+from . import views
+
+urlpatterns = [
+    path("register", views.register_account, name="internal-auth-register"),
+    path("verify", views.verify_credentials, name="internal-auth-verify"),
+    path("oidc-sync", views.sync_oidc_user, name="internal-auth-oidc-sync"),
+    path("password-reset/request", views.request_password_reset, name="internal-auth-reset-request"),
+    path("password-reset/confirm", views.confirm_password_reset, name="internal-auth-reset-confirm"),
+    path("audit", views.record_audit_event, name="internal-auth-audit"),
+]
