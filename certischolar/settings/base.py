@@ -1,5 +1,6 @@
 """Base Django settings for CertiScholar Core."""
 import os
+import sys
 from pathlib import Path
 
 import dj_database_url
@@ -7,12 +8,29 @@ import dj_database_url
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
 
+def _load_dotenv(path: Path) -> None:
+    if "pytest" in sys.modules or not path.is_file():
+        return
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip().strip('"').strip("'")
+        if key:
+            os.environ.setdefault(key, val)
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+TESTING = "pytest" in sys.modules
+DEBUG = TESTING or os.getenv("DJANGO_DEBUG", "").strip().lower() in {"1", "true", "yes"}
+
 def _csv_env(name: str, default: str = "") -> list[str]:
     raw = os.getenv(name, default)
     return [item.strip() for item in raw.split(",") if item.strip()]
 
-
-DEBUG = os.getenv("DJANGO_DEBUG", "").strip().lower() in {"1", "true", "yes"}
 
 SECRET_KEY = os.getenv("DJANGO_SECRET_KEY", "").strip()
 if not SECRET_KEY:
@@ -70,7 +88,7 @@ TEMPLATES = [
 WSGI_APPLICATION = "certischolar.wsgi.application"
 ASGI_APPLICATION = "certischolar.asgi.application"
 
-DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = "" if TESTING else os.getenv("DATABASE_URL", "").strip()
 if DATABASE_URL:
     DATABASES = {
         "default": dj_database_url.parse(
