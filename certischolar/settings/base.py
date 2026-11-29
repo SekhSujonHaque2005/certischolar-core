@@ -59,6 +59,7 @@ INSTALLED_APPS = [
     "apps.evaluations",
     "apps.committees",
     "apps.intelligence",
+    "apps.notifications",
 ]
 
 MIDDLEWARE = [
@@ -147,6 +148,12 @@ if not DEBUG:
 
 CORE_INTERNAL_SECRET = os.getenv("CORE_INTERNAL_SECRET", "").strip()
 AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "").strip() or CORE_INTERNAL_SECRET
+INTERNAL_ENGINE_SECRET = os.getenv("INTERNAL_ENGINE_SECRET", "").strip() or CORE_INTERNAL_SECRET
+OUTBOX_ENCRYPTION_KEY = os.getenv("OUTBOX_ENCRYPTION_KEY", "").strip()
+NOTIFY_REDIS_URL = "" if TESTING else os.getenv("NOTIFY_REDIS_URL", "").strip()
+NOTIFY_DISPATCH_STREAM = os.getenv("NOTIFY_DISPATCH_STREAM", "certischolar:notify:dispatch").strip()
+BREVO_WEBHOOK_SECRET = os.getenv("BREVO_WEBHOOK_SECRET", "").strip()
+RESEND_WEBHOOK_SECRET = os.getenv("RESEND_WEBHOOK_SECRET", "").strip()
 
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": [

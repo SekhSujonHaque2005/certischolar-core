@@ -10,6 +10,8 @@ from django.views.decorators.http import require_GET, require_POST
 from apps.documents.models import Application, ApplicationStatus
 from apps.identity.authentication import require_roles
 from apps.identity.models import Role
+from apps.notifications.models import EmailOutbox
+from apps.notifications.publisher import queue_email_notification
 
 from .models import CommitteeVote, ScholarPassport
 
@@ -82,7 +84,7 @@ def record_committee_vote(request, application_id):
         if summary["approveCount"] >= DEFAULT_QUORUM:
             app.status = ApplicationStatus.FINAL_AWARDED
             app.save(update_fields=["status", "updated_at"])
-            passport, _ = ScholarPassport.objects.get_or_create(
+            passport, created = ScholarPassport.objects.get_or_create(
                 application=app,
                 defaults={
                     "awarded_benefit": app.scheme.benefit_summary,
@@ -90,6 +92,16 @@ def record_committee_vote(request, application_id):
                     "issued_by": request.portal_user,
                 },
             )
+            if created:
+                queue_email_notification(
+                    to_email=app.applicant.email,
+                    template_name="scholar_passport_issued",
+                    recipient_name=app.applicant.full_name,
+                    scheme_title=app.scheme.title,
+                    app_number=app.application_number,
+                    portal_url="https://student.certischolar.company",
+                    priority=EmailOutbox.PRIORITY_HIGH,
+                )
             passport_data = passport.to_dict()
         elif summary["rejectCount"] >= DEFAULT_QUORUM:
             app.status = ApplicationStatus.FINAL_NOT_AWARDED

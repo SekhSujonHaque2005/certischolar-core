@@ -16,6 +16,9 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.notifications.models import EmailOutbox
+from apps.notifications.publisher import queue_email_notification
+
 from .models import AuthAuditEvent, AuthProvider, PasswordResetToken, Role, User
 
 RESET_TTL_MINUTES = 10
@@ -390,6 +393,14 @@ def request_password_reset(request):
             code_hash=_hash_code(code),
             expires_at=timezone.now() + timedelta(minutes=RESET_TTL_MINUTES),
         )
+        outbox = queue_email_notification(
+            to_email=user.email,
+            template_name="password_reset",
+            recipient_name=user.full_name,
+            priority=EmailOutbox.PRIORITY_CRITICAL,
+            secret=code,
+            ttl_minutes=RESET_TTL_MINUTES,
+        )
         _audit(
             "PASSWORD_RESET_REQUEST",
             "success",
@@ -403,6 +414,7 @@ def request_password_reset(request):
     return JsonResponse(
         {
             "issued": True,
+            "outbox_id": str(outbox.id),
             "email": user.email,
             "name": user.full_name,
             "code": code,

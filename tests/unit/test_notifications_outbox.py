@@ -1,0 +1,125 @@
+import base64
+import hashlib
+import hmac
+import json
+import time
+from datetime import timedelta
+
+import pytest
+from django.test import override_settings
+from django.utils import timezone
+
+from apps.identity.models import User
+from apps.notifications.models import EmailOutbox
+from apps.notifications.publisher import queue_email_notification
+
+
+ENGINE_HEADERS = {"HTTP_X_INTERNAL_ENGINE_SECRET": "engine-secret-test"}
+
+
+@pytest.mark.django_db
+@override_settings(INTERNAL_ENGINE_SECRET="engine-secret-test")
+def test_outbox_secret_hydration_scrub_and_state_machine(client):
+    row = queue_email_notification(
+        to_email="scholar@lpu.in",
+        template_name="password_reset",
+        recipient_name="Asha",
+        priority=EmailOutbox.PRIORITY_CRITICAL,
+        secret="739201",
+        ttl_minutes=10,
+    )
+    assert row.encrypted_secret and "739201" not in row.encrypted_secret
+    assert "{{OTP_PLACEHOLDER}}" in row.context_json["html_body"]
+
+    # Unauthorized call rejected
+    assert client.get(f"/internal/v1/notify/secret/{row.id}/").status_code == 401
+
+    # Engine hydrates ephemeral secret
+    sec_res = client.get(f"/internal/v1/notify/secret/{row.id}/", **ENGINE_HEADERS)
+    assert sec_res.status_code == 200
+    assert sec_res.json()["secret"] == "739201"
+
+    # Recover endpoint works while non-terminal
+    rec_res = client.get(f"/internal/v1/notify/recover/{row.id}/", **ENGINE_HEADERS)
+    assert rec_res.status_code == 200
+    assert rec_res.json()["to"] == "scholar@lpu.in"
+
+    # Transition to accepted immediately scrubs encrypted_secret to NULL
+    acc_res = client.post(
+        f"/internal/v1/notify/job/{row.id}/status/",
+        data=json.dumps({"status": "accepted", "provider": "brevo", "provider_message_id": "<msg-123>"}),
+        content_type="application/json",
+        **ENGINE_HEADERS,
+    )
+    assert acc_res.status_code == 200
+    row.refresh_from_db()
+    assert row.status == EmailOutbox.STATUS_ACCEPTED
+    assert row.encrypted_secret is None
+
+    # Terminal state rejects downgrade to retrying
+    client.post(
+        f"/internal/v1/notify/job/{row.id}/status/",
+        data=json.dumps({"status": "retrying", "reason": "should-ignore"}),
+        content_type="application/json",
+        **ENGINE_HEADERS,
+    )
+    row.refresh_from_db()
+    assert row.status == EmailOutbox.STATUS_ACCEPTED
+
+
+@pytest.mark.django_db
+@override_settings(INTERNAL_ENGINE_SECRET="engine-secret-test")
+def test_expired_secret_rejected(client):
+    row = queue_email_notification(
+        to_email="expired@lpu.in",
+        template_name="password_reset",
+        secret="111222",
+        ttl_minutes=5,
+    )
+    EmailOutbox.objects.filter(id=row.id).update(expires_at=timezone.now() - timedelta(minutes=1))
+    res = client.get(f"/internal/v1/notify/secret/{row.id}/", **ENGINE_HEADERS)
+    assert res.status_code == 410
+
+
+@pytest.mark.django_db
+@override_settings(RESEND_WEBHOOK_SECRET="whsec_" + base64.b64encode(b"supersecretkey123").decode("ascii"))
+def test_resend_svix_webhook_marks_outbox_bounced(client):
+    row = EmailOutbox.objects.create(
+        to_email="bounce@lpu.in",
+        template_name="application_submitted",
+        status=EmailOutbox.STATUS_ACCEPTED,
+        provider_name="resend",
+        provider_message_id="re_msg_99",
+    )
+    body = json.dumps({"type": "email.bounced", "data": {"email_id": "re_msg_99"}}).encode("utf-8")
+    svix_id = "msg_1"
+    svix_ts = str(int(time.time()))
+    sig = base64.b64encode(
+        hmac.new(b"supersecretkey123", f"{svix_id}.{svix_ts}.".encode("utf-8") + body, hashlib.sha256).digest()
+    ).decode("ascii")
+
+    res = client.post(
+        "/api/v1/webhooks/notify/resend/",
+        data=body,
+        content_type="application/json",
+        HTTP_SVIX_ID=svix_id,
+        HTTP_SVIX_TIMESTAMP=svix_ts,
+        HTTP_SVIX_SIGNATURE=f"v1,{sig}",
+    )
+    assert res.status_code == 200
+    row.refresh_from_db()
+    assert row.status == EmailOutbox.STATUS_BOUNCED
+
+
+@pytest.mark.django_db
+def test_notifications_admin_renders(client):
+    admin_user = User.objects.create_superuser(
+        email="notify-admin@lpu.in", full_name="Notify Admin", password="AdminPassword!2026"
+    )
+    EmailOutbox.objects.create(
+        to_email="scholar@lpu.in",
+        template_name="scholar_passport_issued",
+        status=EmailOutbox.STATUS_ACCEPTED,
+    )
+    client.force_login(admin_user)
+    assert client.get("/admin/notifications/emailoutbox/").status_code == 200

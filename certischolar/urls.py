@@ -9,6 +9,7 @@ urlpatterns = [
     path("readyz", identity_views.readyz, name="readyz"),
     path("admin/", admin.site.urls),
     path("internal/v1/auth/", include("apps.identity.urls")),
+    path("internal/v1/notify/", include("apps.notifications.urls")),
     path("api/v1/schemes/", include("apps.schemes.urls")),
     path("api/v1/marketplace/", include("apps.marketplace.urls")),
     path("api/v1/applications/", include("apps.documents.urls")),
@@ -16,4 +17,5 @@ urlpatterns = [
     path("api/v1/reviewer/", include("apps.documents.reviewer_urls")),
     path("api/v1/committee/", include("apps.committees.urls")),
     path("api/v1/analytics/", include("apps.intelligence.urls")),
+    path("api/v1/webhooks/notify/", include("apps.notifications.webhook_urls")),
 ]

@@ -15,6 +15,8 @@ from apps.evaluations.engine import evaluate_application
 from apps.evaluations.models import EvaluationRecord
 from apps.identity.authentication import require_roles
 from apps.identity.models import Role
+from apps.notifications.models import EmailOutbox
+from apps.notifications.publisher import queue_email_notification
 from apps.schemes.models import ScholarshipScheme
 
 from .models import Application, ApplicationStatus, Document, DocumentType, ExtractedField
@@ -113,6 +115,16 @@ def applications_collection(request):
                 submitted_at=timezone.now() if submit_now else None,
             )
             evaluate_application(app, actor=user, trigger=EvaluationRecord.Trigger.SUBMISSION)
+            if submit_now:
+                queue_email_notification(
+                    to_email=user.email,
+                    template_name="application_submitted",
+                    recipient_name=user.full_name,
+                    scheme_title=scheme.title,
+                    app_number=app.application_number,
+                    portal_url="https://student.certischolar.company",
+                    priority=EmailOutbox.PRIORITY_HIGH,
+                )
     except IntegrityError:
         return JsonResponse({"error": "You have already started an application for this scheme."}, status=409)
 
@@ -279,4 +291,14 @@ def reviewer_case_decision(request, application_id):
     if remarks:
         app.reviewer_remarks = remarks
     app.save(update_fields=["status", "assigned_reviewer", "reviewer_remarks", "updated_at"])
+    if next_status == ApplicationStatus.NEEDS_REUPLOAD:
+        queue_email_notification(
+            to_email=app.applicant.email,
+            template_name="needs_reupload",
+            recipient_name=app.applicant.full_name,
+            scheme_title=app.scheme.title,
+            app_number=app.application_number,
+            portal_url="https://student.certischolar.company",
+            priority=EmailOutbox.PRIORITY_HIGH,
+        )
     return JsonResponse(app.to_dict(include_documents=True))
