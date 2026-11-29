@@ -1,0 +1,44 @@
+import pytest
+from django.core.management import call_command
+
+from apps.identity.models import User
+from apps.marketplace.models import DonorTrust, GrantPledge
+from apps.schemes.models import ScholarshipScheme
+
+
+@pytest.mark.django_db
+def test_seed_schemes_is_idempotent_and_api_filters_work(client):
+    call_command("seed_schemes")
+    call_command("seed_schemes")
+
+    assert DonorTrust.objects.count() == 2
+    assert ScholarshipScheme.objects.count() == 6
+    assert GrantPledge.objects.count() == 5
+
+    res = client.get("/api/v1/schemes/?category=Technology")
+    assert res.status_code == 200
+    payload = res.json()
+    assert payload["count"] == 1
+    assert payload["results"][0]["code"] == "lpu-nest-2026"
+
+    detail = client.get("/api/v1/schemes/lpu-ews-2026/")
+    assert detail.status_code == 200
+    assert detail.json()["requiresIncomeCert"] is True
+
+    trusts = client.get("/api/v1/marketplace/trusts/")
+    assert trusts.status_code == 200
+    assert trusts.json()["count"] == 2
+
+
+@pytest.mark.django_db
+def test_schemes_and_marketplace_admin_pages(client):
+    call_command("seed_schemes")
+    admin_user = User.objects.create_superuser(
+        email="schemes-admin@lpu.co.in",
+        full_name="Schemes Admin",
+        password="AdminPassword!2026",
+    )
+    client.force_login(admin_user)
+    assert client.get("/admin/schemes/scholarshipscheme/").status_code == 200
+    assert client.get("/admin/marketplace/donortrust/").status_code == 200
+    assert client.get("/admin/marketplace/grantpledge/").status_code == 200

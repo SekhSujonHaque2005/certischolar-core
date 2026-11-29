@@ -53,6 +53,8 @@ INSTALLED_APPS = [
     "corsheaders",
     "rest_framework",
     "apps.identity",
+    "apps.marketplace",
+    "apps.schemes",
 ]
 
 MIDDLEWARE = [
