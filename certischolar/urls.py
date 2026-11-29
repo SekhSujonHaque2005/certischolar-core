@@ -1,6 +1,7 @@
 from django.contrib import admin
 from django.urls import include, path
 
+from apps.documents import views as document_views
 from apps.identity import views as identity_views
 
 urlpatterns = [
@@ -10,4 +11,9 @@ urlpatterns = [
     path("internal/v1/auth/", include("apps.identity.urls")),
     path("api/v1/schemes/", include("apps.schemes.urls")),
     path("api/v1/marketplace/", include("apps.marketplace.urls")),
+    path("api/v1/applications/", include("apps.documents.urls")),
+    path("api/v1/documents/upload/", document_views.upload_document, name="documents-upload"),
+    path("api/v1/reviewer/", include("apps.documents.reviewer_urls")),
+    path("api/v1/committee/", include("apps.committees.urls")),
+    path("api/v1/analytics/", include("apps.intelligence.urls")),
 ]

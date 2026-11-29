@@ -55,6 +55,10 @@ INSTALLED_APPS = [
     "apps.identity",
     "apps.marketplace",
     "apps.schemes",
+    "apps.documents",
+    "apps.evaluations",
+    "apps.committees",
+    "apps.intelligence",
 ]
 
 MIDDLEWARE = [
@@ -142,6 +146,7 @@ if not DEBUG:
     CSRF_COOKIE_SECURE = True
 
 CORE_INTERNAL_SECRET = os.getenv("CORE_INTERNAL_SECRET", "").strip()
+AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "").strip() or CORE_INTERNAL_SECRET
 
 REST_FRAMEWORK = {
     "DEFAULT_RENDERER_CLASSES": [
