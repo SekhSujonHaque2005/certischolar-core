@@ -48,12 +48,40 @@ def make_student(modeladmin, request, queryset):
     queryset.update(role=Role.STUDENT)
 
 
+@admin.action(description="Assign role: CSR Agency")
+def make_agency(modeladmin, request, queryset):
+    queryset.update(role=Role.AGENCY)
+
+
+@admin.action(description="Mark selected emails as verified")
+def verify_emails(modeladmin, request, queryset):
+    queryset.update(email_verified=True)
+
+
+@admin.action(description="Suspend selected accounts")
+def suspend_accounts(modeladmin, request, queryset):
+    queryset.update(is_active=False)
+
+
+@admin.action(description="Activate selected accounts")
+def activate_accounts(modeladmin, request, queryset):
+    queryset.update(is_active=True)
+
+
 @admin.register(User)
 class UserAdmin(BaseUserAdmin):
     form = IdentityUserChangeForm
     add_form = IdentityUserCreationForm
     inlines = [AuthAuditEventInline]
-    actions = [make_student, make_reviewer, make_committee]
+    actions = [
+        make_student,
+        make_reviewer,
+        make_committee,
+        make_agency,
+        verify_emails,
+        activate_accounts,
+        suspend_accounts,
+    ]
 
     list_display = (
         "email",
@@ -63,20 +91,58 @@ class UserAdmin(BaseUserAdmin):
         "auth_provider",
         "email_verified",
         "is_active",
+        "login_count",
         "last_login",
-        "created_at",
+        "last_login_ip",
     )
     list_filter = ("role", "auth_provider", "email_verified", "is_active", "is_staff")
-    search_fields = ("email", "full_name", "reg_id", "oidc_subject")
+    search_fields = ("email", "full_name", "given_name", "family_name", "reg_id", "oidc_subject")
     ordering = ("-created_at",)
-    readonly_fields = ("id", "last_login", "created_at", "updated_at")
+    readonly_fields = (
+        "id",
+        "login_count",
+        "last_login",
+        "last_login_ip",
+        "last_login_provider",
+        "last_oidc_auth_at",
+        "created_at",
+        "updated_at",
+    )
 
     fieldsets = (
         ("Credentials", {"fields": ("id", "email", "password")}),
-        ("Institutional Profile", {"fields": ("full_name", "reg_id", "role", "tenant_id")}),
-        ("SSO & Verification", {"fields": ("auth_provider", "oidc_subject", "email_verified")}),
+        (
+            "Institutional Profile",
+            {"fields": ("full_name", "given_name", "family_name", "nickname", "picture_url", "reg_id", "role", "tenant_id")},
+        ),
+        (
+            "Auth0 / OIDC Identity Details",
+            {
+                "fields": (
+                    "auth_provider",
+                    "oidc_issuer",
+                    "oidc_subject",
+                    "oidc_groups",
+                    "last_oidc_acr",
+                    "last_oidc_auth_at",
+                    "email_verified",
+                )
+            },
+        ),
+        (
+            "Session Activity & Admin Management",
+            {
+                "fields": (
+                    "login_count",
+                    "last_login",
+                    "last_login_ip",
+                    "last_login_provider",
+                    "admin_notes",
+                )
+            },
+        ),
         ("Permissions", {"fields": ("is_active", "is_staff", "is_superuser", "groups", "user_permissions")}),
-        ("Timestamps", {"fields": ("last_login", "created_at", "updated_at")}),
+        ("Timestamps", {"fields": ("created_at", "updated_at")}),
     )
     add_fieldsets = (
         (

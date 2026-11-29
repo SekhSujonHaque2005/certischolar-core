@@ -87,8 +87,16 @@ def test_oidc_sync_preserves_django_admin_role_assignment(client):
         data=json.dumps(
             {
                 "sub": "google-oauth2|998877",
+                "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
                 "email": "dean@lpu.co.in",
                 "name": "Dean Singh",
+                "given_name": "Dean",
+                "family_name": "Singh",
+                "nickname": "dean",
+                "picture": "https://example.com/dean.png",
+                "acr": "cs-loa2",
+                "groups": ["cs-committee"],
+                "auth_time": 1764430000,
                 "primary_role": "student",
             }
         ),
@@ -101,6 +109,11 @@ def test_oidc_sync_preserves_django_admin_role_assignment(client):
     user.refresh_from_db()
     assert user.auth_provider == AuthProvider.HYBRID
     assert user.oidc_subject == "google-oauth2|998877"
+    assert user.given_name == "Dean"
+    assert user.picture_url == "https://example.com/dean.png"
+    assert user.oidc_groups == ["cs-committee"]
+    assert user.last_oidc_acr == "cs-loa2"
+    assert user.login_count == 1
 
 
 @pytest.mark.django_db

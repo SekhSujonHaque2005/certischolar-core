@@ -3,7 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone as dt_timezone
 from functools import wraps
 
 from django.conf import settings
@@ -134,6 +134,7 @@ def register_account(request):
 
     try:
         with transaction.atomic():
+            now = timezone.now()
             user = User.objects.create_user(
                 email=email,
                 password=password,
@@ -142,6 +143,10 @@ def register_account(request):
                 role=role,
                 auth_provider=AuthProvider.PASSWORD,
                 email_verified=False,
+                last_login=now,
+                last_login_ip=ip,
+                last_login_provider=AuthProvider.PASSWORD,
+                login_count=1,
             )
             _audit(
                 "REGISTER",
@@ -201,7 +206,10 @@ def verify_credentials(request):
         return JsonResponse({"error": "Invalid email/registration ID or password."}, status=401)
 
     user.last_login = timezone.now()
-    user.save(update_fields=["last_login", "updated_at"])
+    user.last_login_ip = ip
+    user.last_login_provider = AuthProvider.PASSWORD
+    user.login_count = (user.login_count or 0) + 1
+    user.save(update_fields=["last_login", "last_login_ip", "last_login_provider", "login_count", "updated_at"])
     _audit(
         "LOGIN_SUCCESS",
         "success",
@@ -225,6 +233,18 @@ def sync_oidc_user(request):
     subject = (payload.get("sub") or "").strip()
     email = (payload.get("email") or "").strip().lower()
     full_name = (payload.get("name") or "").strip() or email.split("@")[0]
+    given_name = (payload.get("given_name") or "").strip()[:80]
+    family_name = (payload.get("family_name") or "").strip()[:80]
+    nickname = (payload.get("nickname") or "").strip()[:80]
+    picture_url = (payload.get("picture") or "").strip()[:500]
+    oidc_issuer = (payload.get("iss") or "").strip()[:255]
+    oidc_acr = (payload.get("acr") or "").strip()[:120]
+    raw_groups = payload.get("groups")
+    oidc_groups = [str(g) for g in raw_groups if str(g).strip()] if isinstance(raw_groups, list) else []
+    auth_time_raw = payload.get("auth_time")
+    oidc_auth_at = None
+    if isinstance(auth_time_raw, (int, float)) and auth_time_raw > 0:
+        oidc_auth_at = datetime.fromtimestamp(int(auth_time_raw), tz=dt_timezone.utc)
     default_role = (payload.get("primary_role") or Role.STUDENT).strip().lower()
     tenant_id = (payload.get("tenant_id") or "lpu-main").strip() or "lpu-main"
     ip, ua = _client_meta(payload, request)
@@ -234,6 +254,7 @@ def sync_oidc_user(request):
     if default_role not in Role.values:
         default_role = Role.STUDENT
 
+    now = timezone.now()
     with transaction.atomic():
         user = User.objects.filter(oidc_subject=subject).first() or User.objects.filter(email=email).first()
         if user:
@@ -248,9 +269,43 @@ def sync_oidc_user(request):
                     detail="Inactive user denied at OIDC callback.",
                 )
                 return JsonResponse({"error": "Account is deactivated."}, status=403)
-            update_fields = ["last_login", "email_verified", "updated_at"]
-            user.last_login = timezone.now()
+            update_fields = [
+                "last_login",
+                "last_login_ip",
+                "last_login_provider",
+                "login_count",
+                "email_verified",
+                "oidc_issuer",
+                "oidc_groups",
+                "last_oidc_acr",
+                "last_oidc_auth_at",
+                "updated_at",
+            ]
+            user.last_login = now
+            user.last_login_ip = ip
+            user.last_login_provider = AuthProvider.OIDC
+            user.login_count = (user.login_count or 0) + 1
             user.email_verified = True
+            if oidc_issuer:
+                user.oidc_issuer = oidc_issuer
+            if oidc_groups:
+                user.oidc_groups = oidc_groups
+            if oidc_acr:
+                user.last_oidc_acr = oidc_acr
+            if oidc_auth_at:
+                user.last_oidc_auth_at = oidc_auth_at
+            if given_name and not user.given_name:
+                user.given_name = given_name
+                update_fields.append("given_name")
+            if family_name and not user.family_name:
+                user.family_name = family_name
+                update_fields.append("family_name")
+            if nickname and not user.nickname:
+                user.nickname = nickname
+                update_fields.append("nickname")
+            if picture_url:
+                user.picture_url = picture_url
+                update_fields.append("picture_url")
             if not user.oidc_subject:
                 user.oidc_subject = subject
                 update_fields.append("oidc_subject")
@@ -258,7 +313,7 @@ def sync_oidc_user(request):
                 user.auth_provider = AuthProvider.HYBRID
                 update_fields.append("auth_provider")
             if full_name and not user.full_name:
-                user.full_name = full_name
+                user.full_name = full_name[:160]
                 update_fields.append("full_name")
             user.save(update_fields=update_fields)
         else:
@@ -266,12 +321,23 @@ def sync_oidc_user(request):
                 email=email,
                 password=None,
                 full_name=full_name[:160],
+                given_name=given_name,
+                family_name=family_name,
+                nickname=nickname,
+                picture_url=picture_url,
                 role=default_role,
                 auth_provider=AuthProvider.OIDC,
+                oidc_issuer=oidc_issuer,
                 oidc_subject=subject,
+                oidc_groups=oidc_groups,
+                last_oidc_acr=oidc_acr,
+                last_oidc_auth_at=oidc_auth_at,
                 tenant_id=tenant_id[:64],
                 email_verified=True,
-                last_login=timezone.now(),
+                last_login=now,
+                last_login_ip=ip,
+                last_login_provider=AuthProvider.OIDC,
+                login_count=1,
             )
 
         _audit(
@@ -281,7 +347,7 @@ def sync_oidc_user(request):
             provider=AuthProvider.OIDC,
             ip_address=ip,
             user_agent=ua,
-            detail="OIDC SSO login synchronized.",
+            detail=f"OIDC SSO login synchronized (sub={subject}, acr={oidc_acr or 'none'}).",
         )
 
     return JsonResponse({"user": user.to_claims()})
