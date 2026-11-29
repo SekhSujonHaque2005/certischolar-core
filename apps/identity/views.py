@@ -295,21 +295,24 @@ def request_password_reset(request):
     if err:
         return err
 
-    email = (payload.get("email") or "").strip().lower()
+    identifier = (payload.get("identifier") or payload.get("email") or "").strip()
     ip, ua = _client_meta(payload, request)
-    if not email:
-        return JsonResponse({"error": "Email is required."}, status=400)
+    if not identifier:
+        return JsonResponse({"error": "Email or registration ID is required."}, status=400)
 
-    user = User.objects.filter(email=email, is_active=True).first()
+    user = User.objects.filter(
+        Q(email=identifier.lower()) | Q(reg_id=identifier.upper()),
+        is_active=True,
+    ).first()
     if not user:
         _audit(
             "PASSWORD_RESET_REQUEST",
             "denied",
-            email_attempted=email,
+            email_attempted=identifier.lower(),
             provider=AuthProvider.PASSWORD,
             ip_address=ip,
             user_agent=ua,
-            detail="Reset requested for unknown or inactive email.",
+            detail="Reset requested for unknown or inactive account.",
         )
         return JsonResponse({"issued": False})
 
@@ -350,17 +353,21 @@ def confirm_password_reset(request):
     if err:
         return err
 
-    email = (payload.get("email") or "").strip().lower()
+    identifier = (payload.get("identifier") or payload.get("email") or "").strip()
     code = (payload.get("code") or "").strip()
     new_password = payload.get("new_password") or ""
     ip, ua = _client_meta(payload, request)
 
-    if not email or not code or len(new_password) < 8:
-        return JsonResponse({"error": "Email, recovery code, and 8+ character password are required."}, status=400)
+    if not identifier or not code or len(new_password) < 8:
+        return JsonResponse({"error": "Account identifier, recovery code, and 8+ character password are required."}, status=400)
 
+    email = identifier.lower()
     now = timezone.now()
     with transaction.atomic():
-        user = User.objects.filter(email=email, is_active=True).first()
+        user = User.objects.filter(
+            Q(email=email) | Q(reg_id=identifier.upper()),
+            is_active=True,
+        ).first()
         token = (
             PasswordResetToken.objects.select_for_update()
             .filter(user=user, used_at__isnull=True, expires_at__gt=now)
