@@ -112,6 +112,28 @@ def test_resend_svix_webhook_marks_outbox_bounced(client):
 
 
 @pytest.mark.django_db
+@override_settings(BREVO_WEBHOOK_SECRET="brevo-bearer-secret")
+def test_brevo_webhook_accepts_bearer_and_header(client):
+    row = EmailOutbox.objects.create(
+        to_email="brevo-bounce@lpu.in",
+        template_name="application_submitted",
+        status=EmailOutbox.STATUS_ACCEPTED,
+        provider_name="brevo",
+        provider_message_id="<brevo-msg-99>",
+    )
+    payload = json.dumps({"event": "hard_bounce", "message-id": "<brevo-msg-99>"})
+    res = client.post(
+        "/api/v1/webhooks/notify/brevo/",
+        data=payload,
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer brevo-bearer-secret",
+    )
+    assert res.status_code == 200
+    row.refresh_from_db()
+    assert row.status == EmailOutbox.STATUS_BOUNCED
+
+
+@pytest.mark.django_db
 @override_settings(INTERNAL_ENGINE_SECRET="engine-secret-test", BREVO_WEBHOOK_SECRET="webhook-secret-test")
 def test_delivery_receipt_received_before_acceptance_survives_and_deduplicates(client):
     row = EmailOutbox.objects.create(to_email="recipient@example.test", template_name="application_submitted")

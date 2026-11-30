@@ -139,6 +139,10 @@ def recover_payload(request, outbox_id):
 def brevo_webhook(request):
     expected = getattr(settings, "BREVO_WEBHOOK_SECRET", "")
     provided = request.headers.get("X-Webhook-Secret", "")
+    if not provided:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.startswith("Bearer "):
+            provided = auth_header[7:].strip()
     if not expected or not hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8")):
         return JsonResponse({"error": "Forbidden"}, status=403)
     data = webhook_data(webhook_body(request))
