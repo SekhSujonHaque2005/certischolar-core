@@ -124,6 +124,7 @@ paths:
       parameters:
       - $ref: '#/components/parameters/Limit'
       - $ref: '#/components/parameters/Offset'
+      - $ref: '#/components/parameters/IncludeDemoSchemes'
       - name: open_only
         in: query
         schema:
@@ -192,6 +193,7 @@ paths:
         schema:
           type: string
           maxLength: 64
+      - $ref: '#/components/parameters/IncludeDemoSchemes'
       responses:
         '200':
           description: Successful response
@@ -3788,7 +3790,7 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Scheme"
+                $ref: "#/components/schemas/ManagedScheme"
           headers:
             ETag:
               schema:
@@ -7449,6 +7451,14 @@ components:
       name: svix-signature
       description: Version 1 signature over event ID, timestamp, and the original body.
   parameters:
+    IncludeDemoSchemes:
+      name: include_demo
+      in: query
+      schema:
+        type: string
+        enum: ['true', 'false']
+        default: 'true'
+      description: Set to false to exclude marked demonstration schemes in development. Production always excludes demonstration schemes.
     Limit:
       name: limit
       in: query
@@ -9982,7 +9992,7 @@ components:
         results:
           type: "array"
           items:
-            $ref: "#/components/schemas/Scheme"
+            $ref: "#/components/schemas/ManagedScheme"
         count:
           type: "integer"
           minimum: 0
@@ -9991,6 +10001,17 @@ components:
           minimum: 0
       required: ["results","count","nextOffset"]
       additionalProperties: false
+    ManagedScheme:
+      allOf:
+        - $ref: "#/components/schemas/Scheme"
+        - type: object
+          properties:
+            isActive:
+              type: boolean
+            updatedAt:
+              type: string
+              format: date-time
+          required: ["isActive", "updatedAt"]
     InstitutionAuditEntry:
       type: "object"
       properties:

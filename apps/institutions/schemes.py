@@ -136,7 +136,7 @@ def scheme_changes(request):
 @require_roles(Role.ADMIN)
 def managed_schemes(request):
     rows = ScholarshipScheme.objects.filter(institution=institution(request)).select_related("sponsor_trust")
-    return page(request, rows.order_by("deadline", "code"), lambda row: row.to_dict())
+    return page(request, rows.order_by("deadline", "code"), managed_data)
 
 
 @require_GET
@@ -144,7 +144,11 @@ def managed_schemes(request):
 def managed_scheme(request, code):
     row = get_object_or_404(ScholarshipScheme.objects.select_related("sponsor_trust"),
                             institution=institution(request), code=code)
-    return resource(row, lambda value: value.to_dict())
+    return resource(row, managed_data)
+
+
+def managed_data(row):
+    return {**row.to_dict(), "isActive": row.is_active, "updatedAt": row.updated_at.isoformat()}
 
 
 @require_GET

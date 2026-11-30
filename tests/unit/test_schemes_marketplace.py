@@ -1,12 +1,15 @@
 import pytest
 from django.core.management import call_command
+from django.test import override_settings
 
 from apps.identity.models import User
 from apps.marketplace.models import DonorTrust, GrantPledge
+from apps.schemes.demo import CANONICAL_SCHEMES
 from apps.schemes.models import ScholarshipScheme
 
 
 @pytest.mark.django_db
+@override_settings(DEBUG=True)
 def test_seed_schemes_is_idempotent_and_api_filters_work(client):
     call_command("seed_schemes")
     call_command("seed_schemes")
@@ -25,6 +28,13 @@ def test_seed_schemes_is_idempotent_and_api_filters_work(client):
     detail = client.get("/api/v1/schemes/lpu-ews-2026/")
     assert detail.status_code == 200
     assert detail.json()["requiresIncomeCert"] is True
+    public_only = client.get("/api/v1/schemes/?open_only=false&include_demo=false")
+    assert public_only.status_code == 200
+    assert public_only.json()["count"] == 0
+    assert client.get("/api/v1/schemes/lpu-ews-2026/?include_demo=false").status_code == 404
+    for sample in CANONICAL_SCHEMES:
+        ScholarshipScheme.objects.filter(code=sample["code"]).update(trust_label=sample["trust_label"])
+    assert client.get("/api/v1/schemes/?open_only=false&include_demo=false").json()["count"] == 0
 
     trusts = client.get("/api/v1/marketplace/trusts/")
     assert trusts.status_code == 200
