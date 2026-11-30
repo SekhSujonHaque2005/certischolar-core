@@ -180,3 +180,20 @@ def test_scanner_requires_definitive_verdict(monkeypatch, reply, status):
         with pytest.raises(APIError) as failure:
             scan_upload(b"sample")
         assert failure.value.status == status
+
+
+@pytest.mark.django_db
+@override_settings(
+    DEBUG=False, TESTING=False, DOCUMENT_STORAGE="b2", DOCUMENT_B2_BUCKET="private-fixture",
+    DOCUMENT_B2_REGION="us-west-004", DOCUMENT_B2_KEY_ID="test-key-id",
+    DOCUMENT_B2_APPLICATION_KEY="test-application-key", DOCUMENT_CLAMD_SOCKET="",
+    DOCUMENT_SCAN_REQUIRED=False,
+)
+def test_production_opt_out_scan_allows_b2_readiness_and_upload(client):
+    assert client.get("/readyz").status_code == 200
+    scan_upload(b"%PDF-1.4")
+    with override_settings(DOCUMENT_SCAN_REQUIRED=True):
+        assert client.get("/readyz").status_code == 503
+        with pytest.raises(APIError) as blocked:
+            scan_upload(b"%PDF-1.4")
+        assert blocked.value.status == 503

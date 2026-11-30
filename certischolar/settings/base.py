@@ -198,6 +198,7 @@ DOCUMENT_B2_REGION = os.getenv("DOCUMENT_B2_REGION", "").strip()
 DOCUMENT_B2_KEY_ID = os.getenv("DOCUMENT_B2_KEY_ID", "").strip()
 DOCUMENT_B2_APPLICATION_KEY = os.getenv("DOCUMENT_B2_APPLICATION_KEY", "").strip()
 DOCUMENT_CLAMD_SOCKET = os.getenv("DOCUMENT_CLAMD_SOCKET", "").strip()
+DOCUMENT_SCAN_REQUIRED = os.getenv("DOCUMENT_SCAN_REQUIRED", "true").strip().lower() not in {"0", "false", "no"}
 DOCUMENT_OCR_ENABLED = os.getenv("DOCUMENT_OCR_ENABLED", "").strip().lower() in {"1", "true", "yes"}
 DOCUMENT_OCR_LANGUAGES = os.getenv("DOCUMENT_OCR_LANGUAGES", "eng+hin+pan").strip()
 DOCUMENT_OCR_MODEL_DIR = os.getenv("DOCUMENT_OCR_MODEL_DIR", "").strip()

@@ -14,10 +14,15 @@ SCAN_TIMEOUT = 8
 CHUNK_BYTES = 128 * 1024
 
 
+def malware_scan_configured():
+    """Return True when ClamAV is configured or scan enforcement is explicitly opted out."""
+    return bool(settings.DOCUMENT_CLAMD_SOCKET) or not getattr(settings, "DOCUMENT_SCAN_REQUIRED", True)
+
+
 def scan_upload(data):
     path = settings.DOCUMENT_CLAMD_SOCKET
     if not path:
-        if settings.DEBUG or settings.TESTING:
+        if settings.DEBUG or settings.TESTING or not getattr(settings, "DOCUMENT_SCAN_REQUIRED", True):
             return
         raise APIError(503, "Document scanning is unavailable.")
 

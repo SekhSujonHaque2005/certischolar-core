@@ -21,6 +21,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.documents.scanning import malware_scan_configured
 from apps.documents.storage import private_storage_configured
 from apps.institutions.models import Institution, InstitutionEvent, StaffInvitation
 from apps.notifications.models import EmailOutbox
@@ -151,7 +152,7 @@ def required_migrations():
 @require_GET
 def readyz(request):
     if not (settings.DEBUG or settings.TESTING) and (
-        not private_storage_configured(settings.DOCUMENT_STORAGE) or not settings.DOCUMENT_CLAMD_SOCKET
+        not private_storage_configured(settings.DOCUMENT_STORAGE) or not malware_scan_configured()
     ):
         return JsonResponse({"ready": False}, status=503)
     try:
