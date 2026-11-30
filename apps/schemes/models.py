@@ -2,15 +2,17 @@
 import uuid
 
 from django.db import models
+from django.utils import timezone
 
 
 class ScholarshipScheme(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    institution = models.ForeignKey("institutions.Institution", null=True, blank=True, on_delete=models.PROTECT)
     code = models.SlugField(max_length=64, unique=True)
     title = models.CharField(max_length=200)
     publisher = models.CharField(max_length=160)
     publisher_type = models.CharField(max_length=80, default="University")
-    trust_label = models.CharField(max_length=120, default="Official University Gazette")
+    trust_label = models.CharField(max_length=120, default="Institutional listing")
     category = models.CharField(max_length=100, db_index=True)
     education_level = models.CharField(max_length=100, default="Undergraduate")
     location = models.CharField(max_length=120, default="Punjab, India")
@@ -54,7 +56,7 @@ class ScholarshipScheme(models.Model):
             "location": self.location,
             "academicCycle": self.academic_cycle,
             "deadline": self.deadline.isoformat(),
-            "isOpen": self.is_active,
+            "isOpen": self.is_active and self.deadline >= timezone.localdate(),
             "benefit": self.benefit_summary,
             "benefitPercentage": float(self.benefit_percentage) if self.benefit_percentage is not None else None,
             "minPercentage": float(self.min_percentage) if self.min_percentage is not None else None,

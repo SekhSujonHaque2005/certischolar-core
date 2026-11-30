@@ -13,9 +13,10 @@ def test_seed_schemes_is_idempotent_and_api_filters_work(client):
 
     assert DonorTrust.objects.count() == 2
     assert ScholarshipScheme.objects.count() == 6
+    assert ScholarshipScheme.objects.filter(institution_id="lpu-main").count() == 6
     assert GrantPledge.objects.count() == 5
 
-    res = client.get("/api/v1/schemes/?category=Technology")
+    res = client.get("/api/v1/schemes/?category=Technology&open_only=false")
     assert res.status_code == 200
     payload = res.json()
     assert payload["count"] == 1
@@ -27,7 +28,9 @@ def test_seed_schemes_is_idempotent_and_api_filters_work(client):
 
     trusts = client.get("/api/v1/marketplace/trusts/")
     assert trusts.status_code == 200
-    assert trusts.json()["count"] == 2
+    assert trusts.json()["count"] == 0
+    DonorTrust.objects.filter(slug="lpu-merit-endowment").update(is_verified=True)
+    assert client.get("/api/v1/marketplace/trusts/").json()["count"] == 1
 
 
 @pytest.mark.django_db

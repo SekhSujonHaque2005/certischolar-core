@@ -1,0 +1,21 @@
+{% extends "admin/schemes/workspace/base.html" %}
+{% block workspace %}
+<header class="cs-hero cs-hero-compact">
+  <div><p class="cs-context">{{ tenant.name }} · {{ scheme.code }}</p><h1>{{ scheme.title }}</h1>
+    <p class="cs-lead">{% include "admin/schemes/workspace/listing_status.html" %} <span>{{ scheme.category }}</span></p></div>
+  {% if can_revise %}<a class="cs-button cs-primary" href="{% url 'admin:schemes_scholarshipscheme_revise' scheme.pk %}">Propose changes</a>{% endif %}
+</header>
+<div class="cs-split">
+  <section class="cs-panel cs-pane"><h2>Listing details</h2>{% include "admin/schemes/workspace/details_fields.html" %}</section>
+  <section class="cs-panel cs-pane"><h2>Recent proposals</h2>
+    {% if proposals %}
+    <ul class="cs-timeline">
+      {% for proposal in proposals %}
+      <li><a href="{% url 'admin:schemes_scholarshipscheme_proposal' proposal.pk %}">{{ proposal.definition.title|default:proposal.target_code }}</a>
+        <p>{{ proposal.created_at|date:"d M Y" }} · {% include "admin/schemes/workspace/proposal_status.html" %}</p></li>
+      {% endfor %}
+    </ul>
+    {% else %}<p>No proposals recorded for this scholarship.</p>{% endif %}
+  </section>
+</div>
+{% endblock %}

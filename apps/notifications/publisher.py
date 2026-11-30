@@ -9,7 +9,8 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 
-from .models import EmailOutbox
+from .models import EmailOutbox, NotificationTemplate
+from .templates import NAMES, render_custom
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +72,14 @@ def render_template(template_name: str, recipient_name: str = "", scheme_title: 
         )
         return subject, html_body
 
+    if template_name in {"staff_invited", "reviewer_assigned", "committee_assigned"}:
+        title, lead = {
+            "staff_invited": ("Institutional staff invitation", f"{scheme} has invited you to a staff role."),
+            "reviewer_assigned": ("Document review task", f"Application <strong>{app_no}</strong> is assigned to your review queue."),
+            "committee_assigned": ("Committee review task", f"Application <strong>{app_no}</strong> is ready for your committee review."),
+        }[template_name]
+        return title, wrap(title, lead, f'<p><a href="{link}">Open CertiScholar</a></p>')
+
     if template_name == "scholar_passport_issued":
         subject = f"Scholarship approved: {scheme_title}"
         html_body = wrap(
@@ -79,6 +88,11 @@ def render_template(template_name: str, recipient_name: str = "", scheme_title: 
             f'<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">View Your Scholar Passport</a></p>',
         )
         return subject, html_body
+
+    if template_name == "deadline_reminder":
+        title = "Upcoming scholarship deadline"
+        return title, wrap(title, f"The deadline for <strong>{scheme}</strong> is approaching.",
+                           f'<p><a href="{link}">Open your scholarship workspace</a></p>')
 
     subject = f"CertiScholar update: {scheme_title or 'Portal Notification'}"
     html_body = wrap(
@@ -110,9 +124,12 @@ def publish_outbox_to_stream(outbox_id) -> bool:
     }
     try:
         client.xadd(stream_name, payload)
-        row.status = EmailOutbox.STATUS_PUBLISHED
-        row.last_published_at = timezone.now()
-        row.save(update_fields=["status", "last_published_at", "updated_at"])
+        now = timezone.now()
+        EmailOutbox.objects.filter(
+            id=row.id, updated_at=row.updated_at, status=row.status, attempt_count=row.attempt_count
+        ).update(
+            status=EmailOutbox.STATUS_PUBLISHED, last_published_at=now, updated_at=now
+        )
         return True
     except Exception as exc:
         logger.warning("Could not publish outbox %s to Redis stream: %s", outbox_id, exc)
@@ -130,17 +147,25 @@ def queue_email_notification(
     priority: str = EmailOutbox.PRIORITY_NORMAL,
     secret: str | None = None,
     ttl_minutes: int | None = None,
+    tenant_id: str = "",
 ) -> EmailOutbox:
-    subject, html_body = render_template(
-        template_name,
-        recipient_name=recipient_name,
-        scheme_title=scheme_title,
-        app_number=app_number,
-        portal_url=portal_url,
-    )
+    revision = None
+    if tenant_id and not secret and template_name in NAMES:
+        revision = NotificationTemplate.objects.filter(
+            institution_id=tenant_id, status=NotificationTemplate.Status.PUBLISHED, name=template_name,
+        ).first()
+    if revision:
+        subject, html_body = render_custom(revision, {
+            "recipient_name": recipient_name, "scheme_title": scheme_title,
+            "application_number": app_number, "portal_url": portal_url,
+        })
+    else:
+        subject, html_body = render_template(template_name, recipient_name, scheme_title, app_number, portal_url)
     row = EmailOutbox(
         to_email=(to_email or "").strip().lower(),
         template_name=template_name,
+        tenant_id=tenant_id,
+        template_revision=revision,
         priority=priority,
         context_json={"subject": subject, "html_body": html_body},
         expires_at=timezone.now() + timedelta(minutes=ttl_minutes) if ttl_minutes else None,
@@ -169,12 +194,13 @@ def replay_pending_outbox(*, batch_size: int = 50, stale_minutes: int = 2) -> di
         expires_at__lte=now,
     )
     expired_count = 0
-    for row in expired_qs[:batch_size]:
-        row.status = EmailOutbox.STATUS_FAILED
-        row.failure_reason = "Secret expired before stream dispatch."
-        row.encrypted_secret = None
-        row.save(update_fields=["status", "failure_reason", "encrypted_secret", "updated_at"])
-        expired_count += 1
+    for row_id in expired_qs.values_list("id", flat=True)[:batch_size]:
+        expired_count += expired_qs.filter(id=row_id).update(
+            status=EmailOutbox.STATUS_FAILED,
+            failure_reason="Secret expired before stream dispatch.",
+            encrypted_secret=None,
+            updated_at=now,
+        )
 
     candidates = EmailOutbox.objects.filter(
         Q(status=EmailOutbox.STATUS_PENDING)

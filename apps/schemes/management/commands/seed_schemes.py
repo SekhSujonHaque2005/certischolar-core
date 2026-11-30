@@ -1,8 +1,10 @@
-"""Seed canonical LPU/CS-SRS-002 scholarship schemes and CSR donor trusts."""
+"""Seed local demonstration records for the institutional workflow."""
 from datetime import date
 
-from django.core.management.base import BaseCommand
+from django.conf import settings
+from django.core.management.base import BaseCommand, CommandError
 
+from apps.institutions.operations import LEGACY_TENANT
 from apps.marketplace.models import DonorTrust, GrantPledge
 from apps.schemes.models import ScholarshipScheme
 
@@ -151,9 +153,11 @@ CANONICAL_SCHEMES = [
 
 
 class Command(BaseCommand):
-    help = "Seed canonical institutional donor trusts and scholarship schemes idempotently."
+    help = "Seed local demonstration donor trusts and scholarship schemes."
 
     def handle(self, *args, **options):
+        if not (settings.DEBUG or settings.TESTING):
+            raise CommandError("Demonstration data can only be seeded in a debug environment.")
         trusts = {}
         for item in CANONICAL_TRUSTS:
             trust, _ = DonorTrust.objects.update_or_create(slug=item["slug"], defaults=item)
@@ -161,9 +165,12 @@ class Command(BaseCommand):
 
         for raw in CANONICAL_SCHEMES:
             data = dict(raw)
+            data["trust_label"] = "Demonstration data"
             trust_slug = data.pop("trust_slug", None)
             data["sponsor_trust"] = trusts.get(trust_slug)
-            scheme, _ = ScholarshipScheme.objects.update_or_create(code=data["code"], defaults=data)
+            scheme, _ = ScholarshipScheme.objects.update_or_create(
+                code=data["code"], defaults=data, create_defaults={**data, "institution_id": LEGACY_TENANT},
+            )
             if scheme.sponsor_trust:
                 GrantPledge.objects.get_or_create(
                     trust=scheme.sponsor_trust,

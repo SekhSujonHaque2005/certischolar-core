@@ -1,0 +1,34 @@
+# Backend acceptance against CS-SRS-002 v3.2
+
+This records local implementation and test evidence. Institutional acceptance IDs retain the status in the controlled SRS until the required parties accept the evidence. PostgreSQL tests use synthetic records.
+
+| SRS requirements | Backend entry points and evidence | Remaining acceptance or implementation |
+| --- | --- | --- |
+| FR-0.1 to FR-0.6 | Auth and Core identity contracts. Staff invitations, revocation, and tenant-scoped administrative resources. Identity and backend expansion suites. | Verify the institutional IdP, account lifecycle and tenancy configuration. Verify production email ownership and SIS membership mapping. |
+| FR-1.1 to FR-1.7 | Application documents and resumable upload sessions. Original attachment scans, checksums, immutable versions and a staging pruner. Document storage, intelligence and resumable upload tests. | Live B2 and malware scanner acceptance, direct-to-object upload and capture-quality preflight. |
+| FR-2.1 to FR-2.6 | CPU OCR jobs, native OCR tests, evidence overlays, fallback and scoped archive and retry APIs. | Lawful language, handwriting and difficult-scan corpus with measured coverage and capacity. |
+| FR-3.1 to FR-3.5 | OCR classification signals, versioned tenant extraction profiles and source references. Synthetic template and classifier tests. | Authorized issuer recognition profiles, benchmark and multipage document-classification acceptance. |
+| FR-4.1 to FR-4.5 | OCR suggestions with evidence, field review and correction, approved literal aliases, and document history. Document intelligence and application workflow suites. | Profile coverage and validation on supported real layouts, scripts and document types. |
+| FR-5.1 to FR-5.4 | Reviewed score recomputation, recorded declaration differences and grading profiles pinned to policy versions. Policy and profile tests. | Institution-approved grading semantics and full longitudinal cross-document checks. |
+| FR-6.1 to FR-6.6 | Manual official-source checks, original PDF-signature evidence and a consent-bound synthetic authorization flow. Sandbox, signature and revocation tests. | Live issuer adapters, rate governance, authorized retention of provider data, and partner acceptance. |
+| FR-7.1 to FR-7.8 | Versioned rules, simulation, publication, sealed ranking, quorum, decisions and reproduction. Policy workflow and concurrent PostgreSQL tests. | Institution-approved live rule sets and independent approval evidence for pilot acceptance. |
+| FR-8.1 to FR-8.4 | Assigned reviewer queues, evidence flags, and independent escalation resolution before referral. Application workflow and escalation tests. | Composite priority, feedback and model lifecycle controls. |
+| FR-9.1 to FR-9.6 | Case timelines, institutional event audit, download audit, controlled exports and transactional outbox. Workflow, identity and expansion suites. | Break-glass workflow and independent audit integrity assessment. |
+| FR-10.1 to FR-10.4 | Notification inbox, staff task email, approved template versions, explicit reminder opt-in with a deduplicated deadline command, and provider receipts. Outbox, reminder and template tests, Go Notify race suite and synthetic Redis dispatch. | Live delivery receipts and operational reminder scheduling. |
+| FR-11.1 to FR-11.4 | Analytics overview, tenant scheme funnel, and permission-gated report export. Core routes and OpenAPI contract. | Validated equity distribution, reviewer performance and anomaly reporting. |
+| FR-12.1 to FR-12.4 | Academic cycles, effective-dated scheme proposals and independent release. Existing snapshots retained through scheme rollover. Institutional workflow test. | Institution-approved calendars and an automatic release scheduler. |
+| FR-13.1 to FR-13.10 | Approved source registry, canonical sandbox snapshots, digests, source-domain validation and change detection. Source fixture test. | Credential-backed ingestion, provider-specific parsers, scheduled refresh, provenance and operational monitoring on approved sources. |
+| FR-14.1 to FR-14.8 | Agency onboarding, private authority evidence, verifier decisions, versioned listings, high-risk dual control, complaints and takedown. Agency workflow test. | Agency team delegation, publisher appeals, evidence renewal operations and contracted publisher integrations. |
+| FR-15.1 to FR-15.8 | Unified institutional and agency catalogue, filters, self-declared matching, shortlist and moderation. Catalogue and agency tests. | Multilingual semantic search, recommendation fairness validation, household planning and deadline reminders. |
+| FR-16.1 to FR-16.8 | Award claim previews, scoped consent, revocation, referrals and receipts. Existing private application documents. Passport end-to-end test. | Reusable multi-credential vault and live partner submissions and status reconciliation. |
+| FR-17.1 to FR-17.7 | Versioned cited circulars, human-approved publication, offline draft predicates, reviewed translations and the existing ruleset simulation and replay APIs. Policy content and policy workflow tests. | Approved evidence corpus, complete clause tracing for every rule release and institution-specific impact analysis. |
+| FR-18.1 to FR-18.8 | Award response, renewal request and evidence review, disbursement milestones, grievance cases and legal holds. Award and case workflows. | Renewal scheduling, benefit conflicts, outcomes tracking and approved end-to-end erasure. |
+| FR-19.1 to FR-19.7 | Scope-bound partner sandbox, keys, referrals, signed event delivery and receipts, canonical source rows and versioned OpenAPI. Partner conformance and API contract tests. | Live partner agreements, outbound delivery, schema conformance certification and bulk interchange operations. |
+| FR-20.1 to FR-20.8 | Offline cited guidance, resumable drafts and uploads, next actions, appointment and privacy cases, accessibility preferences and reviewed translations. Expansion suite. | Operational support service acceptance and consented reminder schedules. |
+
+## Verified local release checks
+
+- Build the Core API image and run the full suite with the native OCR runtime, disposable PostgreSQL 16 and synthetic fixtures. The OpenAPI test asserts that every mounted operation is documented and local schema references resolve.
+- Rehearse the upgrade from the previous Core schema. Verify that existing applications and captured policies survive institutional ownership backfill.
+- Verify Core outbox publication through Redis, Go Notify, a local HTTP provider and the accepted-status callback. Keep live provider delivery and final delivery receipts in the production acceptance record.
+- Run Go race tests and vet for Auth and Notify. Confirm that production settings reject verification, source-ingestion and partner sandbox flags.

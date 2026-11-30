@@ -1,6 +1,8 @@
 from django.contrib import admin
 
-from .models import Application, Document, ExtractedField
+from certischolar.admin import ReadOnlyRecordAdmin
+
+from .models import Application, Document, ExtractedField, WorkflowEvent
 
 
 class DocumentInline(admin.TabularInline):
@@ -17,7 +19,7 @@ class ExtractedFieldInline(admin.TabularInline):
 
 
 @admin.register(Application)
-class ApplicationAdmin(admin.ModelAdmin):
+class ApplicationAdmin(ReadOnlyRecordAdmin):
     inlines = [DocumentInline]
     list_display = (
         "application_number",
@@ -35,7 +37,7 @@ class ApplicationAdmin(admin.ModelAdmin):
 
 
 @admin.register(Document)
-class DocumentAdmin(admin.ModelAdmin):
+class DocumentAdmin(ReadOnlyRecordAdmin):
     inlines = [ExtractedFieldInline]
     list_display = ("application", "doc_type", "file_name", "status", "aggregate_confidence", "uploaded_at")
     list_filter = ("doc_type", "status")
@@ -44,7 +46,14 @@ class DocumentAdmin(admin.ModelAdmin):
 
 
 @admin.register(ExtractedField)
-class ExtractedFieldAdmin(admin.ModelAdmin):
+class ExtractedFieldAdmin(ReadOnlyRecordAdmin):
     list_display = ("document", "field_name", "extracted_value", "confidence", "is_corrected", "corrected_value")
     list_filter = ("is_corrected", "field_name")
     search_fields = ("document__application__application_number", "field_name", "extracted_value")
+
+
+@admin.register(WorkflowEvent)
+class WorkflowEventAdmin(ReadOnlyRecordAdmin):
+    list_display = ("created_at", "application", "event", "actor", "request_id")
+    list_filter = ("event",)
+    search_fields = ("application__application_number", "request_id")

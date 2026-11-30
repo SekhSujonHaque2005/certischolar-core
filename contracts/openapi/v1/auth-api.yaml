@@ -1,0 +1,204 @@
+openapi: 3.1.0
+info:
+  title: CertiScholar Auth Gateway
+  version: 1.1.0
+  description: Production browser API and routes exposed only by the local preview.
+paths:
+  /healthz:
+    get:
+      operationId: authLiveness
+      responses:
+        '200': {description: Gateway is responding}
+  /readyz:
+    get:
+      operationId: authReadiness
+      responses:
+        '200': {description: Required authentication dependencies are available}
+        '503': {description: A required dependency is unavailable}
+  /v1/auth/oidc/start:
+    post:
+      operationId: startOidc
+      x-modes: [production]
+      requestBody:
+        $ref: '#/components/requestBodies/Turnstile'
+      responses:
+        '200':
+          description: Short-lived browser authorization transaction
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [authorization_url]
+                properties:
+                  authorization_url: {type: string, format: uri}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/oidc/callback:
+    get:
+      operationId: finishOidc
+      x-modes: [production]
+      parameters:
+        - {name: state, in: query, schema: {type: string}}
+        - {name: code, in: query, schema: {type: string}}
+        - {name: error, in: query, schema: {type: string}}
+      responses:
+        '303':
+          description: Return to the gateway sign-in page with the result
+          headers:
+            Location: {schema: {type: string}}
+  /v1/auth/session:
+    get:
+      operationId: inspectBrowserSession
+      security: [{BrowserSession: []}]
+      responses:
+        '200': {$ref: '#/components/responses/BrowserIdentity'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/portal-token:
+    get:
+      operationId: issuePortalAssertion
+      x-modes: [production-core-connected]
+      security: [{BrowserSession: []}]
+      parameters:
+        - name: portal
+          in: query
+          schema: {type: string, enum: [student, reviewer, committee, admin, agency]}
+      responses:
+        '200':
+          description: Core-validated assertion for the identified portal
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, portal_url, claims]
+                properties:
+                  access_token: {type: string, description: Short-lived assertion for the Core API}
+                  token_type: {const: Bearer}
+                  expires_in: {type: integer, minimum: 1, maximum: 300}
+                  portal_url: {type: string, format: uri}
+                  claims: {type: object}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/logout:
+    post:
+      operationId: revokeBrowserSession
+      security: [{BrowserSession: []}, {}]
+      responses:
+        '200': {description: Browser sign-out confirmed}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/login:
+    post:
+      operationId: passwordLogin
+      x-modes: [production-core-connected, development]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, password]
+              properties:
+                identifier: {type: string}
+                password: {type: string}
+                turnstile_token: {type: string, description: Required in production}
+                portal_hint: {type: string}
+                remember: {type: boolean}
+      responses:
+        '200': {$ref: '#/components/responses/BrowserIdentity'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/register:
+    post:
+      operationId: registerBrowserAccount
+      x-modes: [production-core-connected, development]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, dpdp_consent]
+              properties:
+                name: {type: string}
+                email: {type: string, format: email}
+                reg_id: {type: string}
+                password: {type: string}
+                dpdp_consent: {const: true}
+                portal_hint: {type: string}
+                turnstile_token: {type: string, description: Required in production}
+      responses:
+        '201': {$ref: '#/components/responses/BrowserIdentity'}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/password/forgot:
+    post:
+      operationId: requestBrowserRecovery
+      x-modes: [production-core-connected, development]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier]
+              properties:
+                identifier: {type: string}
+                turnstile_token: {type: string, description: Required in production}
+      responses:
+        '200': {description: Recovery request accepted for processing}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/password/reset:
+    post:
+      operationId: resetBrowserPassword
+      x-modes: [production-core-connected, development]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [identifier, code, new_password]
+              properties:
+                identifier: {type: string}
+                code: {type: string}
+                new_password: {type: string}
+      responses:
+        '200': {description: Password reset completed}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/auth/portals:
+    get:
+      operationId: listPreviewPortals
+      x-modes: [development]
+      responses:
+        '200': {description: Preview portal paths}
+  /v1/auth/validate:
+    post:
+      operationId: validatePreviewToken
+      x-modes: [development]
+      responses:
+        '200': {description: Valid preview token}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    BrowserSession:
+      type: apiKey
+      in: cookie
+      name: __Host-cs_session
+  requestBodies:
+    Turnstile:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [turnstile_token]
+            properties:
+              turnstile_token: {type: string}
+  responses:
+    Error: {description: Request rejected or required dependency unavailable}
+    BrowserIdentity:
+      description: Current browser identity and portal destination
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              authenticated: {type: boolean}
+              user: {type: object}
+              claims: {type: object}
+              redirect_url: {type: string}

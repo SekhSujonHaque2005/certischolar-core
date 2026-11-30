@@ -1,0 +1,65 @@
+{% extends "admin/schemes/workspace/base.html" %}
+{% block workspace %}
+<header class="cs-hero cs-hero-compact">
+  <div><p class="cs-context">{{ tenant.name }} · {{ proposal.target_code }}</p><h1>{{ proposal.definition.title|default:proposal.target_code }}</h1>
+    <p class="cs-lead">{% include "admin/schemes/workspace/proposal_status.html" %} <span>{% if proposal.base_revision %}Scholarship update{% else %}New scholarship{% endif %}</span></p></div>
+  <a class="cs-button cs-secondary" href="{{ workspace_url }}?tab=review">Review queue</a>
+</header>
+<div class="cs-split">
+  <section class="cs-panel cs-pane">
+    <h2>Proposed details</h2>
+    {% if differences %}
+    <div class="cs-table-scroll" tabindex="0" role="region" aria-label="Changes compared with the current listing">
+      <table class="cs-diff">
+        <caption>Changes compared with the current listing</caption>
+        <thead><tr><th scope="col">Field</th><th scope="col">Current</th><th scope="col">Proposed</th></tr></thead>
+        <tbody>{% for label, previous, proposed in differences %}
+          <tr><th scope="row">{{ label }}</th>
+            <td>{% include "admin/schemes/workspace/field_value.html" with value=previous %}</td>
+            <td>{% include "admin/schemes/workspace/field_value.html" with value=proposed %}</td></tr>
+        {% endfor %}</tbody>
+      </table>
+    </div>
+    {% endif %}
+    {% include "admin/schemes/workspace/details_fields.html" %}
+    {% if current_scheme %}<p><a class="cs-table-link" href="{% url 'admin:schemes_scholarshipscheme_change' current_scheme.pk %}">View published listing</a></p>{% endif %}
+  </section>
+  <div class="cs-review-sidebar">
+    <section class="cs-panel cs-pane">
+      <h2>Decision</h2>
+      <dl class="cs-decision">
+        <div><dt>Submitted by</dt><dd>{{ proposal.created_by.full_name|default:proposal.created_by.email }}</dd></div>
+        {% if proposal.approved_by %}<div><dt>Approved by</dt><dd>{{ proposal.approved_by.full_name|default:proposal.approved_by.email }}</dd></div>{% endif %}
+        <div><dt>Earliest publish date</dt><dd>{{ proposal.effective_on|date:"d M Y" }}</dd></div>
+      </dl>
+      {% if form.errors %}
+      <div class="cs-alert" role="alert">{{ form.non_field_errors }}{{ form.revision.errors }}{{ form.action.errors }}{{ form.reason.errors }}</div>
+      {% endif %}
+      {% if can_decide or is_publisher and proposal.effective_on <= today %}
+      <form class="cs-decision-form" method="post">
+        {% csrf_token %}{{ form.revision }}
+        {{ form.reason.label_tag }}{{ form.reason }}
+        <div class="cs-decision-actions">
+          {% if can_decide %}<button class="cs-button cs-secondary" name="action" value="REJECT">Reject</button><button class="cs-button cs-primary" name="action" value="APPROVE">Approve</button>
+          {% else %}<button class="cs-button cs-primary" name="action" value="APPLY">Publish scholarship</button>{% endif %}
+        </div>
+      </form>
+      {% elif proposal.status == "PROPOSED" %}<p class="cs-note">A different administrator with approval permission can review this proposal.</p>
+      {% elif proposal.status == "APPROVED" %}<p class="cs-note">The approving administrator can publish on or after the effective date.</p>
+      {% endif %}
+    </section>
+    <section class="cs-panel cs-pane">
+      <h2>Activity</h2>
+      <ul class="cs-timeline">
+      {% for event in history %}
+        <li>
+          <strong>{% if event.kind == "scheme.change_proposed" %}Submitted{% elif event.kind == "scheme.change_approved" %}Approved{% elif event.kind == "scheme.change_applied" %}Published{% else %}Rejected{% endif %}</strong>
+          <p>{% if event.actor %}{{ event.actor.full_name|default:event.actor.email }} · {% endif %}{{ event.created_at|date:"d M Y, H:i" }}</p>
+          {% if event.reason %}<p>{{ event.reason }}</p>{% endif %}
+        </li>
+      {% empty %}<li>No activity recorded.</li>{% endfor %}
+      </ul>
+    </section>
+  </div>
+</div>
+{% endblock %}

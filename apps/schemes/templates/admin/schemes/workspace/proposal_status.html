@@ -1,0 +1,4 @@
+{% if proposal.status == "APPLIED" %}<span class="cs-status cs-positive">Published</span>
+{% elif proposal.status == "APPROVED" %}<span class="cs-status cs-positive">Approved</span>
+{% elif proposal.status == "PROPOSED" %}<span class="cs-status cs-pending">Awaiting review</span>
+{% else %}<span class="cs-status cs-rejected">Rejected</span>{% endif %}

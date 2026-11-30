@@ -1,0 +1,110 @@
+openapi: 3.1.0
+info:
+  title: CertiScholar Notify Service
+  version: 1.1.0
+  description: Internal dispatch and monitoring. Core exposes the provider webhook endpoints.
+paths:
+  /healthz:
+    get:
+      operationId: notifyLiveness
+      responses:
+        '200': {description: Process is responding}
+  /health/live:
+    get:
+      operationId: notifyLivenessAlias
+      responses:
+        '200': {description: Process is responding}
+  /readyz:
+    get:
+      operationId: notifyReadiness
+      responses:
+        '200': {description: Required dependencies are available}
+        '503': {description: A required dependency is unavailable}
+  /health/ready:
+    get:
+      operationId: notifyReadinessAlias
+      responses:
+        '200': {description: Required dependencies are available}
+        '503': {description: A required dependency is unavailable}
+  /metrics:
+    get:
+      operationId: notifyMetrics
+      responses:
+        '200':
+          description: Prometheus text exposition on the private monitoring network
+          content:
+            text/plain:
+              schema: {type: string}
+  /v1/notifications/email:
+    post:
+      operationId: queueEmail
+      security: [{EngineSecret: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [to_email, subject, html_body]
+              properties:
+                outbox_id: {type: string, format: uuid, description: Stable ID required for queued production intake}
+                to_email: {type: string, format: email, maxLength: 254}
+                subject: {type: string, maxLength: 200}
+                html_body: {type: string}
+                template_code: {type: string, maxLength: 64}
+                priority: {type: string, maxLength: 16}
+                async: {type: boolean, description: Compatibility field. Production always queues email.}
+      responses:
+        '202':
+          description: The production queue has accepted the command
+          headers:
+            Idempotency-Replayed: {schema: {type: string, enum: ['true']}}
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, outbox_id, channel]
+                properties:
+                  status: {type: string, enum: [QUEUED_FOR_DISPATCH, ACCEPTED]}
+                  outbox_id: {type: string}
+                  channel: {type: string}
+        '409': {description: Command ID was already bound to different content}
+        default: {$ref: '#/components/responses/Error'}
+  /v1/notifications/sms:
+    post:
+      operationId: dispatchSms
+      security: [{EngineSecret: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [phone_number, message]
+              properties:
+                phone_number: {type: string, pattern: '^\+[1-9][0-9]{7,14}$'}
+                message: {type: string, description: Maximum 2048 bytes}
+                idempotency_key: {type: string, maxLength: 128, description: Required for live gateway dispatch}
+      responses:
+        '202':
+          description: The upstream gateway accepted the request or the explicit simulation completed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, idempotency_key]
+                properties:
+                  status: {type: string, enum: [SENT_TO_GATEWAY, SIMULATED]}
+                  idempotency_key: {type: string}
+                  simulated: {type: boolean}
+        default: {$ref: '#/components/responses/Error'}
+components:
+  securitySchemes:
+    EngineSecret:
+      type: apiKey
+      in: header
+      name: X-Internal-Engine-Secret
+  responses:
+    Error: {description: Request rejected or required dependency unavailable}

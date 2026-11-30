@@ -1,0 +1,44 @@
+{% extends "admin/schemes/workspace/base.html" %}
+{% block workspace %}
+<header class="cs-hero cs-hero-compact">
+  <div><p class="cs-context">{{ tenant.name }}</p><h1>{{ title }}</h1>
+    {% if cycle_form %}<p class="cs-lead">Set the date range for a new cycle.</p>
+    {% elif scheme %}<p class="cs-lead">{{ scheme.title }} · {{ scheme.code }}</p>
+    {% else %}<p class="cs-lead">Enter the listing, eligibility, and publication details for review.</p>{% endif %}
+  </div>
+</header>
+{% if needs_cycle %}
+<section class="cs-panel cs-empty">
+  <h2>Add an academic cycle first</h2>
+  <p>Every scholarship deadline must be within a cycle for this institution.</p>
+  {% if can_add_cycle %}<a class="cs-button cs-primary" href="{% url 'admin:schemes_scholarshipscheme_add_cycle' %}?next=scholarship">Add academic cycle</a>
+  {% else %}<p>Ask an administrator with academic cycle permissions to create one.</p>{% endif %}
+</section>
+{% else %}
+<form class="cs-edit-form" method="post">
+  {% csrf_token %}
+  {% for field in form.hidden_fields %}{{ field }}{{ field.errors }}{% endfor %}
+  {% if form.non_field_errors %}<div class="cs-alert" role="alert">{{ form.non_field_errors }}</div>{% endif %}
+  {% if form.errors and not form.non_field_errors %}<p class="cs-alert" role="alert">Review the highlighted fields before submitting.</p>{% endif %}
+  {% for heading, fields in sections %}
+  <fieldset class="cs-form-section">
+    <legend>{{ heading }}</legend>
+    <div class="cs-fields">
+      {% for field in fields %}
+      <div class="cs-field{% if field.name == 'description' %} cs-full{% endif %}{% if field.field.widget.input_type == 'checkbox' %} cs-check{% endif %}">
+        {% if field.field.widget.input_type == "checkbox" %}{{ field }}{{ field.label_tag }}
+        {% else %}{{ field.label_tag }}{{ field }}{% endif %}
+        {% if field.help_text %}<p class="cs-help" id="{{ field.auto_id }}_helptext">{{ field.help_text }}</p>{% endif %}
+        {{ field.errors }}
+      </div>
+      {% endfor %}
+    </div>
+  </fieldset>
+  {% endfor %}
+  <div class="cs-form-actions">
+    <a class="cs-button cs-secondary" href="{% if scheme %}{% url 'admin:schemes_scholarshipscheme_change' scheme.pk %}{% else %}{{ workspace_url }}?tab={{ tab }}{% endif %}">Cancel</a>
+    <button class="cs-button cs-primary" type="submit">{% if cycle_form %}Create academic cycle{% else %}Submit for review{% endif %}</button>
+  </div>
+</form>
+{% endif %}
+{% endblock %}

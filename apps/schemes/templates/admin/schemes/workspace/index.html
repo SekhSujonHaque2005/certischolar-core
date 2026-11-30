@@ -1,0 +1,114 @@
+{% extends "admin/schemes/workspace/base.html" %}
+{% block workspace %}
+<header class="cs-hero">
+  <div>
+    <p class="cs-context">{{ tenant.name }}</p>
+    <h1>Scholarships</h1>
+    <p class="cs-lead">Manage listings, review changes, and publish scholarships for your academic cycles.</p>
+  </div>
+  {% if tab == "cycles" %}
+    {% if can_add_cycle %}<a class="cs-button cs-primary" href="{% url 'admin:schemes_scholarshipscheme_add_cycle' %}"><span aria-hidden="true">+</span> Add academic cycle</a>{% endif %}
+  {% elif can_add %}
+    <a class="cs-button cs-primary" href="{% url 'admin:schemes_scholarshipscheme_add' %}"><span aria-hidden="true">+</span> Add scholarship</a>
+  {% endif %}
+</header>
+<dl class="cs-metrics">
+  <div><dt>Total scholarships</dt><dd>{{ counts.total }}</dd></div>
+  <div><dt>Open for applications</dt><dd>{{ counts.open }}</dd></div>
+  <div><dt>Closed or inactive</dt><dd>{{ counts.closed }}</dd></div>
+  <div><dt>Awaiting review or release</dt><dd>{{ counts.review }}</dd></div>
+</dl>
+<nav class="cs-tabs" aria-label="Scholarship workspace">
+  <a href="{{ workspace_url }}"{% if tab == "catalog" %} aria-current="page"{% endif %}>Catalog</a>
+  <a href="{{ workspace_url }}?tab=review"{% if tab == "review" %} aria-current="page"{% endif %}>Review queue <span>{{ counts.review }}</span></a>
+  <a href="{{ workspace_url }}?tab=cycles"{% if tab == "cycles" %} aria-current="page"{% endif %}>Academic cycles</a>
+</nav>
+<section class="cs-panel" aria-labelledby="catalog-heading">
+  <header class="cs-panel-head">
+    <div>
+      <h2 id="catalog-heading">{% if tab == "review" %}Scheme proposals{% elif tab == "cycles" %}Academic cycles{% else %}Scholarship catalog{% endif %}</h2>
+      <p>{{ page.paginator.count }} result{{ page.paginator.count|pluralize }}</p>
+    </div>
+    <form class="cs-filters" method="get">
+      <input type="hidden" name="tab" value="{{ tab }}">
+      <div>
+        <label for="cs-query">Search {% if tab == "review" %}proposals{% elif tab == "cycles" %}cycles{% else %}scholarships{% endif %}</label>
+        <input id="cs-query" type="search" name="q" value="{{ query }}" placeholder="Search by name or code" maxlength="120">
+      </div>
+      {% if filters %}
+      <div>
+        <label for="cs-status">Status</label>
+        <select id="cs-status" name="status">
+          {% for key, label in filters %}<option value="{{ key }}"{% if status == key %} selected{% endif %}>{{ label }}</option>{% endfor %}
+        </select>
+      </div>
+      {% endif %}
+      <button class="cs-button cs-secondary" type="submit">Filter</button>
+    </form>
+  </header>
+  {% if page.object_list %}
+  <div class="cs-table-scroll" tabindex="0" role="region" aria-labelledby="catalog-heading">
+    {% if tab == "catalog" %}
+    <table>
+      <thead><tr><th scope="col">Scholarship</th><th scope="col">Category</th><th scope="col">Cycle</th><th scope="col">Deadline</th><th scope="col">Seats</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+      <tbody>
+      {% for scheme in page %}
+      {% url 'admin:schemes_scholarshipscheme_change' scheme.pk as scheme_url %}
+      <tr>
+        <th scope="row"><a class="cs-row-title" href="{{ scheme_url }}">{{ scheme.title }}</a><small>{{ scheme.code }}</small></th>
+        <td>{{ scheme.category }}</td><td>{{ scheme.academic_cycle }}</td><td class="cs-nowrap">{{ scheme.deadline|date:"d M Y" }}</td>
+        <td class="cs-number">{{ scheme.quota_seats }}</td>
+        <td>{% include "admin/schemes/workspace/listing_status.html" %}</td>
+        <td><a class="cs-table-link" href="{{ scheme_url }}" aria-label="Manage {{ scheme.title }}">Manage <span aria-hidden="true">&rsaquo;</span></a></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% elif tab == "review" %}
+    <table>
+      <thead><tr><th scope="col">Proposal</th><th scope="col">Submitted by</th><th scope="col">Earliest publish date</th><th scope="col">Status</th><th scope="col">Action</th></tr></thead>
+      <tbody>
+      {% for proposal in page %}
+      {% url 'admin:schemes_scholarshipscheme_proposal' proposal.pk as proposal_url %}
+      <tr>
+        <th scope="row"><a class="cs-row-title" href="{{ proposal_url }}">{{ proposal.definition.title|default:proposal.target_code }}</a><small>{{ proposal.target_code }} · {% if proposal.base_revision %}Update{% else %}New scholarship{% endif %}</small></th>
+        <td>{{ proposal.created_by.full_name|default:proposal.created_by.email }}</td><td class="cs-nowrap">{{ proposal.effective_on|date:"d M Y" }}</td>
+        <td>{% include "admin/schemes/workspace/proposal_status.html" %}</td>
+        <td><a class="cs-table-link" href="{{ proposal_url }}" aria-label="Open proposal for {{ proposal.target_code }}">Open <span aria-hidden="true">&rsaquo;</span></a></td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <table>
+      <thead><tr><th scope="col">Cycle code</th><th scope="col">Start date</th><th scope="col">End date</th><th scope="col">Status</th></tr></thead>
+      <tbody>
+      {% for cycle in page %}
+      <tr><th scope="row">{{ cycle.code }}</th><td>{{ cycle.starts_on|date:"d M Y" }}</td><td>{{ cycle.ends_on|date:"d M Y" }}</td><td>
+        {% if cycle.ends_on < today %}<span class="cs-status">Ended</span>
+        {% elif cycle.starts_on > today %}<span class="cs-status cs-pending">Upcoming</span>
+        {% else %}<span class="cs-status cs-positive">Current</span>{% endif %}
+      </td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% endif %}
+  </div>
+  {% else %}
+  <div class="cs-empty">
+    <h3>{% if query or status %}No matches{% elif tab == "review" %}No proposals yet{% elif tab == "cycles" %}No academic cycles yet{% else %}No scholarships yet{% endif %}</h3>
+    {% if query or status %}<a class="cs-table-link" href="{{ workspace_url }}?tab={{ tab }}">Clear filters</a>
+    {% elif tab == "cycles" %}<p>Create an academic cycle to set the dates available for scholarship deadlines.</p>
+    {% elif tab == "review" %}<p>New scholarships and proposed updates appear here for review.</p>
+    {% else %}<p>Approved scholarships appear here after publication.</p>{% endif %}
+  </div>
+  {% endif %}
+  {% if page.has_other_pages %}
+  <nav class="cs-pagination" aria-label="Results pages">
+    {% if page.has_previous %}<a href="?tab={{ tab }}&amp;q={{ query|urlencode }}&amp;status={{ status|urlencode }}&amp;page={{ page.previous_page_number }}">Previous</a>{% endif %}
+    <span>Page {{ page.number }} of {{ page.paginator.num_pages }}</span>
+    {% if page.has_next %}<a href="?tab={{ tab }}&amp;q={{ query|urlencode }}&amp;status={{ status|urlencode }}&amp;page={{ page.next_page_number }}">Next</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>
+{% endblock %}

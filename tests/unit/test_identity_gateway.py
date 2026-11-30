@@ -1,10 +1,12 @@
 import json
+from datetime import timedelta
 
 import pytest
 from django.test import override_settings
+from django.utils import timezone
 
 from apps.identity.authentication import encode_hs256_jwt
-from apps.identity.models import AuthAuditEvent, AuthProvider, Role, User
+from apps.identity.models import AuthAuditEvent, AuthProvider, EnrollmentConsent, Role, User
 from apps.notifications.models import EmailOutbox
 
 
@@ -14,10 +16,26 @@ INTERNAL_HEADERS = {"HTTP_X_INTERNAL_SECRET": "test-gateway-secret"}
 @pytest.mark.django_db
 @override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
 def test_health_and_ready_endpoints(client):
+    root = client.get("/", follow=True)
+    assert root.redirect_chain == [("/healthz", 302)]
+    assert root.json()["service"] == "certischolar-core"
     assert client.get("/healthz").status_code == 200
     ready = client.get("/readyz")
     assert ready.status_code == 200
     assert ready.json()["ready"] is True
+
+
+@pytest.mark.django_db
+@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
+def test_identity_rejects_invalid_json_and_text(client):
+    route = "/internal/v1/auth/verify"
+    for data in (
+        json.dumps({"identifier": "invalid\ud800@example.test", "password": "unused"}),
+        '{"number": ' + "1" * 5000 + '}',
+    ):
+        response = client.post(route, data, content_type="application/json", **INTERNAL_HEADERS)
+        assert response.status_code == 400
+        assert response.json()["code"] == "bad_request"
 
 
 @pytest.mark.django_db
@@ -34,17 +52,16 @@ def test_internal_secret_required(client):
 @pytest.mark.django_db
 @override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
 def test_register_prevents_role_escalation_and_verifies_by_email_or_reg_id(client):
+    data = {
+        "email": "Asha.Sharma@lpu.co.in", "name": "Asha Sharma", "reg_id": "12319901",
+        "password": "StrongPassword!2026", "role": "admin",
+    }
+    rejected = client.post("/internal/v1/auth/register", data=data, content_type="application/json", **INTERNAL_HEADERS)
+    assert rejected.status_code == 400
+    assert not User.objects.filter(reg_id="12319901").exists()
     reg_res = client.post(
         "/internal/v1/auth/register",
-        data=json.dumps(
-            {
-                "email": "Asha.Sharma@lpu.co.in",
-                "name": "Asha Sharma",
-                "reg_id": "12319901",
-                "password": "StrongPassword!2026",
-                "role": "admin",
-            }
-        ),
+        data={**data, "dpdp_consent": True},
         content_type="application/json",
         **INTERNAL_HEADERS,
     )
@@ -52,6 +69,7 @@ def test_register_prevents_role_escalation_and_verifies_by_email_or_reg_id(clien
     user_data = reg_res.json()["user"]
     assert user_data["primary_role"] == Role.STUDENT
     assert user_data["reg_id"] == "12319901"
+    assert EnrollmentConsent.objects.get(user_id=user_data["user_id"]).request_id == reg_res.headers["X-Request-ID"]
 
     login_by_reg = client.post(
         "/internal/v1/auth/verify",
@@ -74,7 +92,7 @@ def test_register_prevents_role_escalation_and_verifies_by_email_or_reg_id(clien
 
 
 @pytest.mark.django_db
-@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
+@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret", AUTH_JWT_SECRET="test-portal-secret", OIDC_REQUIRED_ACR="cs-loa2")
 def test_oidc_sync_requires_explicit_linking_and_preserves_role(client):
     user = User.objects.create_user(
         email="dean@lpu.co.in",
@@ -103,19 +121,20 @@ def test_oidc_sync_requires_explicit_linking_and_preserves_role(client):
     assert unlinked.status_code == 409
     assert unlinked.json()["link_required"] is True
 
-    # Explicit admin-verified linking binds (iss, sub) to the existing staff account.
+    approver = User.objects.create_user(email="approver@example.test", full_name="Test administrator", role=Role.ADMIN)
+    approval = encode_hs256_jwt(approver, "test-portal-secret", acr="cs-loa2")
+    link_data = json.dumps({
+        "sub": "google-oauth2|998877",
+        "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
+        "email": "dean@lpu.co.in",
+        "admin_verified": True,
+    })
+    assert client.post(
+        "/internal/v1/auth/oidc-link", data=link_data, content_type="application/json", **INTERNAL_HEADERS,
+    ).status_code == 403
     linked = client.post(
-        "/internal/v1/auth/oidc-link",
-        data=json.dumps(
-            {
-                "sub": "google-oauth2|998877",
-                "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
-                "email": "dean@lpu.co.in",
-                "admin_verified": True,
-            }
-        ),
-        content_type="application/json",
-        **INTERNAL_HEADERS,
+        "/internal/v1/auth/oidc-link", data=link_data, content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {approval}", **INTERNAL_HEADERS,
     )
     assert linked.status_code == 200
 
@@ -156,9 +175,9 @@ def test_oidc_sync_requires_explicit_linking_and_preserves_role(client):
 
 
 @pytest.mark.django_db
-@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
+@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret", AUTH_JWT_SECRET="portal-jwt-test-secret")
 def test_password_reset_flow_and_attempt_lockout(client):
-    User.objects.create_user(
+    user = User.objects.create_user(
         email="reset@lpu.co.in",
         full_name="Reset User",
         password="OldPassword123",
@@ -178,10 +197,17 @@ def test_password_reset_flow_and_attempt_lockout(client):
     code = outbox.get_secret()
     assert len(code) == 6
 
+    repeated = client.post(
+        "/internal/v1/auth/password-reset/request",
+        data=json.dumps({"email": user.email}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert repeated.json()["issued"] is False
     bad = client.post(
         "/internal/v1/auth/password-reset/confirm",
         data=json.dumps(
-            {"email": "reset@lpu.co.in", "code": "000000", "new_password": "NewPassword123"}
+            {"email": "reset@lpu.co.in", "code": "000000" if code != "000000" else "000001", "new_password": "NewPassword123"}
         ),
         content_type="application/json",
         **INTERNAL_HEADERS,
@@ -198,6 +224,14 @@ def test_password_reset_flow_and_attempt_lockout(client):
     )
     assert good.status_code == 200
 
+    def portal_status(account):
+        token = encode_hs256_jwt(account, "portal-jwt-test-secret")
+        return client.get("/api/v1/auth/session/", HTTP_AUTHORIZATION=f"Bearer {token}").status_code
+
+    assert portal_status(user) == 401
+    user.refresh_from_db()
+    assert portal_status(user) == 200
+
     verify = client.post(
         "/internal/v1/auth/verify",
         data=json.dumps({"identifier": "reset@lpu.co.in", "password": "NewPassword123"}),
@@ -205,6 +239,34 @@ def test_password_reset_flow_and_attempt_lockout(client):
         **INTERNAL_HEADERS,
     )
     assert verify.status_code == 200
+
+
+@pytest.mark.django_db
+@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret")
+def test_password_lockout_counts_email_and_registration_number_together(client):
+    user = User.objects.create_user(
+        email="lockout@example.test", full_name="Password Test", reg_id="10040009", password="KnownPassword123"
+    )
+
+    def verify(identifier, password):
+        return client.post(
+            "/internal/v1/auth/verify",
+            data=json.dumps({"identifier": identifier, "password": password}),
+            content_type="application/json",
+            **INTERNAL_HEADERS,
+        )
+
+    for identifier in (user.email, user.reg_id, user.email, user.reg_id, user.email):
+        assert verify(identifier, "InvalidPassword123").status_code == 401
+    locked = verify(user.reg_id, "KnownPassword123")
+    assert locked.status_code == 429
+    assert 0 < int(locked.headers["Retry-After"]) <= 900
+
+    User.objects.filter(pk=user.pk).update(password_locked_until=timezone.now() - timedelta(seconds=1))
+    assert verify(user.email, "KnownPassword123").status_code == 200
+    user.refresh_from_db()
+    assert user.password_failed_attempts == 0
+    assert user.password_locked_until is None
 
 
 @pytest.mark.django_db
@@ -220,6 +282,9 @@ def test_staff_mfa_enforced_and_gateway_session_revocation(client):
         role=Role.REVIEWER,
         password="StaffPassword123",
     )
+    client.force_login(reviewer)
+    assert client.get("/api/v1/reviewer/cases/").status_code == 401
+    client.logout()
 
     # Privileged staff cannot sign in with password or trigger password recovery.
     pw_attempt = client.post(
@@ -250,7 +315,7 @@ def test_staff_mfa_enforced_and_gateway_session_revocation(client):
     )
 
     # Bearer JWT with matching ACR succeeds until gateway logout revokes its sid.
-    strong_jwt = encode_hs256_jwt(reviewer, "portal-jwt-test-secret", sid="sid-strong", acr="cs-loa2", auth_time=1764430000)
+    strong_jwt = encode_hs256_jwt(reviewer, "portal-jwt-test-secret", sid="sid-strong", acr="cs-loa2")
     assert (
         client.get(
             "/api/v1/reviewer/cases/",

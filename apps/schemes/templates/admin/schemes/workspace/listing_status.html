@@ -1,0 +1,3 @@
+{% if not scheme.is_active %}<span class="cs-status">Inactive</span>
+{% elif scheme.deadline < today %}<span class="cs-status">Closed</span>
+{% else %}<span class="cs-status cs-positive">Open</span>{% endif %}

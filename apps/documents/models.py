@@ -5,6 +5,7 @@ import uuid
 from django.conf import settings
 from django.db import models
 from django.utils import timezone
+from django.utils.dateparse import parse_datetime
 
 
 class ApplicationStatus(models.TextChoices):
@@ -19,6 +20,7 @@ class ApplicationStatus(models.TextChoices):
     FINAL_AWARDED = "FINAL_AWARDED", "Final Awarded"
     FINAL_NOT_AWARDED = "FINAL_NOT_AWARDED", "Final Not Awarded"
     DEFERRED = "DEFERRED", "Deferred"
+    WITHDRAWN = "WITHDRAWN", "Withdrawn"
 
 
 class DocumentType(models.TextChoices):
@@ -31,7 +33,7 @@ class DocumentType(models.TextChoices):
 
 
 def _generate_app_number() -> str:
-    return f"CS-{timezone.now().year}-{secrets.token_hex(3).upper()}"
+    return f"CS-{timezone.now().year}-{secrets.token_hex(8).upper()}"
 
 
 class Application(models.Model):
@@ -51,6 +53,8 @@ class Application(models.Model):
     recomputed_percentage = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
     rule_engine_result = models.CharField(max_length=32, default="PENDING")
     rule_engine_notes = models.JSONField(default=dict, blank=True)
+    policy_snapshot = models.JSONField(default=dict, blank=True, editable=False)
+    committee_round = models.PositiveIntegerField(default=1, editable=False)
     assigned_reviewer = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         null=True,
@@ -58,18 +62,22 @@ class Application(models.Model):
         on_delete=models.SET_NULL,
         related_name="assigned_reviews",
     )
+    committee_members = models.ManyToManyField(
+        settings.AUTH_USER_MODEL, blank=True, related_name="assigned_committee_cases"
+    )
     reviewer_remarks = models.TextField(blank=True)
     submitted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     class Meta:
-        ordering = ["-updated_at"]
+        ordering = ["-updated_at", "id"]
+        indexes = [models.Index(fields=["status", "-updated_at"], name="cs_app_status_updated_idx")]
         constraints = [
             models.UniqueConstraint(fields=["applicant", "scheme"], name="uniq_applicant_scheme")
         ]
 
-    def to_dict(self, include_documents: bool = False) -> dict:
+    def to_dict(self, include_documents: bool = False, *, include_internal: bool = True) -> dict:
         data = {
             "id": str(self.id),
             "applicationNumber": self.application_number,
@@ -89,12 +97,13 @@ class Application(models.Model):
             "recomputedPercentage": float(self.recomputed_percentage) if self.recomputed_percentage is not None else None,
             "ruleEngineResult": self.rule_engine_result,
             "ruleEngineNotes": self.rule_engine_notes,
-            "reviewerRemarks": self.reviewer_remarks,
             "submittedAt": self.submitted_at.isoformat() if self.submitted_at else None,
             "updatedAt": self.updated_at.isoformat(),
         }
+        if include_internal:
+            data["reviewerRemarks"] = self.reviewer_remarks
         if include_documents:
-            data["documents"] = [doc.to_dict() for doc in self.documents.prefetch_related("extracted_fields").all()]
+            data["documents"] = [doc.to_dict(include_internal=include_internal) for doc in self.documents.all()]
         return data
 
     def __str__(self) -> str:
@@ -102,6 +111,12 @@ class Application(models.Model):
 
 
 class Document(models.Model):
+    class Storage(models.TextChoices):
+        LEGACY = "legacy", "Untracked content"
+        DATABASE = "database", "Database"
+        S3 = "s3", "Private object storage"
+        B2 = "b2", "Backblaze B2"
+
     class DocStatus(models.TextChoices):
         UPLOADED = "UPLOADED", "Uploaded"
         OCR_DONE = "OCR_DONE", "OCR Extracted"
@@ -115,6 +130,8 @@ class Document(models.Model):
     file_size = models.PositiveIntegerField()
     mime_type = models.CharField(max_length=100, default="application/pdf")
     storage_key = models.CharField(max_length=500)
+    storage_backend = models.CharField(max_length=12, choices=Storage.choices, default=Storage.LEGACY)
+    storage_version = models.CharField(max_length=1024, blank=True)
     sha256_checksum = models.CharField(max_length=64)
     status = models.CharField(max_length=24, choices=DocStatus.choices, default=DocStatus.UPLOADED)
     raw_ocr_text = models.TextField(blank=True)
@@ -122,22 +139,25 @@ class Document(models.Model):
     uploaded_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        ordering = ["-uploaded_at"]
+        ordering = ["-uploaded_at", "id"]
 
-    def to_dict(self) -> dict:
-        return {
+    def to_dict(self, *, include_internal=True) -> dict:
+        available = self.storage_backend != self.Storage.LEGACY
+        data = {
             "id": str(self.id),
             "docType": self.doc_type,
             "fileName": self.file_name,
             "fileSize": self.file_size,
             "mimeType": self.mime_type,
             "sha256": self.sha256_checksum,
-            "status": self.status,
-            "rawOcrText": self.raw_ocr_text,
-            "aggregateConfidence": self.aggregate_confidence,
+            "status": self.status if available else "CONTENT_UNAVAILABLE",
+            "aggregateConfidence": self.aggregate_confidence if available else 0,
             "uploadedAt": self.uploaded_at.isoformat(),
-            "extractedFields": [f.to_dict() for f in self.extracted_fields.all()],
+            "extractedFields": [f.to_dict(include_rationale=include_internal) for f in self.extracted_fields.all()] if available else [],
         }
+        if include_internal and available:
+            data["rawOcrText"] = self.raw_ocr_text
+        return data
 
     def __str__(self) -> str:
         return f"{self.application.application_number} - {self.doc_type}"
@@ -165,22 +185,268 @@ class ExtractedField(models.Model):
     class Meta:
         ordering = ["page_number", "field_name"]
 
-    def to_dict(self) -> dict:
+    def to_dict(self, *, include_rationale=True) -> dict:
         box = None
         if None not in (self.box_ymin, self.box_xmin, self.box_ymax, self.box_xmax):
             box = {"ymin": self.box_ymin, "xmin": self.box_xmin, "ymax": self.box_ymax, "xmax": self.box_xmax}
-        return {
+        data = {
             "id": str(self.id),
             "fieldName": self.field_name,
             "extractedValue": self.extracted_value,
             "confidence": self.confidence,
             "correctedValue": self.corrected_value if self.is_corrected else None,
             "isCorrected": self.is_corrected,
-            "correctionRationale": self.correction_rationale,
             "boundingBox": box,
             "pageNumber": self.page_number,
         }
+        if include_rationale:
+            data["correctionRationale"] = self.correction_rationale
+        return data
 
     def __str__(self) -> str:
         val = self.corrected_value if self.is_corrected else self.extracted_value
         return f"{self.field_name}: {val}"
+
+
+class DocumentContent(models.Model):
+    document = models.OneToOneField(Document, on_delete=models.CASCADE, primary_key=True)
+    content = models.BinaryField(editable=False)
+
+
+class DocumentUploadSession(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="upload_sessions")
+    doc_type = models.CharField(max_length=32, choices=DocumentType.choices)
+    file_name = models.CharField(max_length=200)
+    mime_type = models.CharField(max_length=100)
+    sha256_checksum = models.CharField(max_length=64)
+    expected_size = models.PositiveIntegerField()
+    received_size = models.PositiveIntegerField(default=0)
+    expires_at = models.DateTimeField(db_index=True)
+    document = models.ForeignKey(Document, null=True, on_delete=models.SET_NULL)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["application", "expires_at"], name="cs_upload_app_expiry_idx")]
+
+
+class DocumentUploadChunk(models.Model):
+    upload = models.ForeignKey(DocumentUploadSession, on_delete=models.CASCADE, related_name="chunks")
+    offset = models.PositiveIntegerField()
+    sha256_checksum = models.CharField(max_length=64)
+    content = models.BinaryField(editable=False)
+
+    class Meta:
+        ordering = ["offset"]
+        constraints = [models.UniqueConstraint(fields=["upload", "offset"], name="cs_upload_chunk_offset_unique")]
+
+
+class DocumentOCR(models.Model):
+    class State(models.TextChoices):
+        QUEUED = "QUEUED", "Queued"
+        PROCESSING = "PROCESSING", "Processing"
+        SUCCEEDED = "SUCCEEDED", "Succeeded"
+        REVIEW_REQUIRED = "REVIEW_REQUIRED", "Needs human review"
+        FAILED = "FAILED", "Failed"
+        SUPERSEDED = "SUPERSEDED", "Superseded"
+
+    document = models.OneToOneField(Document, on_delete=models.CASCADE, primary_key=True, related_name="ocr")
+    state = models.CharField(max_length=20, choices=State.choices, default=State.QUEUED)
+    request_id = models.CharField(max_length=32, blank=True)
+    attempts = models.PositiveSmallIntegerField(default=0)
+    available_at = models.DateTimeField(default=timezone.now)
+    lease = models.UUIDField(null=True, editable=False)
+    lease_expires_at = models.DateTimeField(null=True, editable=False)
+    reason = models.CharField(max_length=40, blank=True)
+    pages = models.JSONField(default=list, blank=True)
+    credential_check = models.JSONField(default=dict, blank=True)
+    profile_snapshot = models.JSONField(default=dict, blank=True)
+    classification = models.JSONField(default=dict, blank=True)
+    finished_at = models.DateTimeField(null=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["state", "available_at"], name="cs_ocr_available_idx"),
+            models.Index(fields=["state", "lease_expires_at"], name="cs_ocr_lease_idx"),
+        ]
+
+    def credential_result(self, *, include_internal):
+        if not self.credential_check:
+            return None
+        evidence = self.credential_check.copy()
+        if evidence["status"] == "SIGNATURE_VALID":
+            valid_until = parse_datetime(evidence.get("validUntil", ""))
+            if valid_until is None or timezone.is_naive(valid_until) or valid_until <= timezone.now():
+                evidence.update(status="REVIEW_REQUIRED", reason="SIGNATURE_EVIDENCE_EXPIRED")
+        if not include_internal:
+            evidence.pop("signerFingerprint", None)
+        return evidence
+
+
+class DocumentOCRRevision(models.Model):
+    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name="ocr_revisions")
+    state = models.CharField(max_length=20, choices=DocumentOCR.State.choices)
+    reason = models.CharField(max_length=40, blank=True)
+    pages = models.JSONField(default=list)
+    credential_check = models.JSONField(default=dict)
+    profile_snapshot = models.JSONField(default=dict)
+    classification = models.JSONField(default=dict)
+    request_id = models.CharField(max_length=32, blank=True)
+    attempts = models.PositiveSmallIntegerField()
+    finished_at = models.DateTimeField(null=True)
+    archived_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-archived_at", "-id"]
+
+
+class DocumentVerificationReview(models.Model):
+    class Result(models.TextChoices):
+        CONSISTENT = "CONSISTENT", "Consistent on inspection"
+        DISCREPANCY = "DISCREPANCY", "Discrepancy found"
+        INCONCLUSIVE = "INCONCLUSIVE", "Inconclusive"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name="verification_reviews")
+    document_sha256 = models.CharField(max_length=64, editable=False)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    result = models.CharField(max_length=16, choices=Result.choices)
+    rationale = models.CharField(max_length=1000)
+    recorded_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-recorded_at", "-id"]
+        indexes = [models.Index(fields=["document", "-recorded_at", "-id"], name="cs_doc_ver_review_idx")]
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(result__in=("CONSISTENT", "DISCREPANCY", "INCONCLUSIVE")),
+                name="cs_doc_ver_review_result",
+            ),
+        ]
+
+
+class DocumentSourceCheck(models.Model):
+    class Outcome(models.TextChoices):
+        PENDING = "PENDING", "Awaiting source check"
+        MATCH = "MATCH_RECORDED", "Reviewer recorded a source match"
+        MISMATCH = "MISMATCH_RECORDED", "Reviewer recorded a source mismatch"
+        UNAVAILABLE = "SOURCE_UNAVAILABLE", "Source unavailable or unsupported"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name="source_checks")
+    document_sha256 = models.CharField(max_length=64, editable=False)
+    source = models.CharField(max_length=32)
+    consent_recorded_at = models.DateTimeField(auto_now_add=True)
+    consent_expires_at = models.DateTimeField()
+    revoked_at = models.DateTimeField(null=True)
+    outcome = models.CharField(max_length=24, choices=Outcome.choices, default=Outcome.PENDING)
+    checked_at = models.DateTimeField(null=True)
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    reference = models.CharField(max_length=120, blank=True)
+    rationale = models.CharField(max_length=1000, blank=True)
+
+    class Meta:
+        ordering = ["-consent_recorded_at", "-id"]
+        indexes = [models.Index(fields=["document", "source", "-consent_recorded_at"], name="cs_source_doc_date_idx")]
+
+
+class SandboxVerification(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    consent = models.ForeignKey(DocumentSourceCheck, on_delete=models.CASCADE, related_name="sandbox_checks")
+    state_hash = models.CharField(max_length=64)
+    verifier = models.CharField(max_length=86, blank=True)
+    challenge = models.CharField(max_length=43)
+    code_hash = models.CharField(max_length=64, blank=True)
+    fixture = models.CharField(max_length=24)
+    outcome = models.CharField(max_length=24, blank=True)
+    expires_at = models.DateTimeField(db_index=True)
+    completed_at = models.DateTimeField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+
+
+class DocumentProfile(models.Model):
+    class Kind(models.TextChoices):
+        EXTRACTION = "EXTRACTION"
+        GRADING = "GRADING"
+
+    class Status(models.TextChoices):
+        DRAFT = "DRAFT"
+        TESTED = "TESTED"
+        PUBLISHED = "PUBLISHED"
+        SUPERSEDED = "SUPERSEDED"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    institution = models.ForeignKey("institutions.Institution", on_delete=models.PROTECT)
+    doc_type = models.CharField(max_length=32, choices=DocumentType.choices)
+    kind = models.CharField(max_length=16, choices=Kind.choices)
+    version = models.PositiveIntegerField()
+    source_reference = models.CharField(max_length=200)
+    definition = models.JSONField()
+    tests = models.JSONField(default=list)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.DRAFT)
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    approver = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name="+")
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["kind", "doc_type", "-version", "pk"]
+        permissions = [("publish_document_profile", "Publish reviewed document extraction and grading profiles")]
+        constraints = [
+            models.UniqueConstraint(fields=["institution", "doc_type", "kind", "version"], name="cs_doc_profile_version_unique"),
+            models.UniqueConstraint(fields=["institution", "doc_type", "kind"], condition=models.Q(status="PUBLISHED"),
+                                    name="cs_doc_profile_one_published"),
+        ]
+
+
+class ReviewEscalation(models.Model):
+    class Category(models.TextChoices):
+        DOCUMENT_MISMATCH = "DOCUMENT_MISMATCH"
+        OCR_QUALITY = "OCR_QUALITY"
+        POLICY_AMBIGUITY = "POLICY_AMBIGUITY"
+        SECURITY_CONCERN = "SECURITY_CONCERN"
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    application = models.ForeignKey(Application, on_delete=models.PROTECT, related_name="review_escalations")
+    reviewer = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
+    category = models.CharField(max_length=24, choices=Category.choices)
+    explanation = models.CharField(max_length=1000)
+    resolution = models.CharField(max_length=1000, blank=True)
+    resolved_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name="+")
+    resolved_at = models.DateTimeField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+        permissions = [("resolve_review_escalation", "Resolve escalated application review cases")]
+        constraints = [models.UniqueConstraint(
+            fields=["application"], condition=models.Q(resolved_at__isnull=True), name="cs_one_open_review_escalation",
+        )]
+
+
+class WorkflowEvent(models.Model):
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    application = models.ForeignKey(Application, on_delete=models.PROTECT, related_name="workflow_events")
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.SET_NULL)
+    event = models.CharField(max_length=64)
+    details = models.JSONField(default=dict)
+    request_id = models.CharField(max_length=32)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        indexes = [models.Index(fields=["application", "-created_at"], name="cs_workflow_app_date_idx")]
+
+
+class WorkflowCommand(models.Model):
+    actor = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    operation = models.CharField(max_length=40)
+    key = models.CharField(max_length=128)
+    fingerprint = models.CharField(max_length=64)
+    resource_id = models.UUIDField(null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["actor", "operation", "key"], name="cs_workflow_actor_op_key")]

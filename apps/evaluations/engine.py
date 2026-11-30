@@ -1,118 +1,143 @@
-"""Deterministic percentage recomputation and CS-SRS-002 eligibility rule engine."""
+"""Deterministic recommendations based on documented, reviewed inputs."""
+
 from decimal import Decimal, InvalidOperation
 
-from apps.documents.models import DocumentType, ExtractedField
+from apps.documents.models import Document, DocumentType, ExtractedField
+from apps.documents.profile_rules import grading_result
+
 from .models import EvaluationRecord
+from .policy import evaluate_rules
+
+EVALUATOR_VERSION = "rules-v1"
 
 
-def _effective_field_value(application, field_names: set[str], doc_types: set[str]) -> str | None:
+def _reviewed_fields(application):
+    latest = {}
+    for document in application.documents.exclude(storage_backend=Document.Storage.LEGACY):
+        latest.setdefault(document.doc_type, document.id)
+    values, sources = {}, []
     fields = ExtractedField.objects.filter(
-        document__application=application,
-        document__doc_type__in=doc_types,
-        field_name__in=field_names,
-    ).order_by("-is_corrected", "-confidence")
-    first = fields.first()
-    if not first:
-        return None
-    return (first.corrected_value if first.is_corrected else first.extracted_value) or None
+        document_id__in=latest.values(), is_corrected=True,
+    ).select_related("document").order_by("-updated_at", "id")
+    for field in fields:
+        key = (field.document.doc_type, field.field_name)
+        if key in values:
+            continue
+        values[key] = field.corrected_value
+        sources.append({
+            "fieldId": str(field.id), "field": field.field_name, "documentType": field.document.doc_type,
+            "documentId": str(field.document_id), "checksum": field.document.sha256_checksum,
+            "reviewedAt": field.updated_at.isoformat(),
+        })
+    return latest, values, sources
 
 
-def _parse_decimal(raw: str | None) -> Decimal | None:
+def _decimal(raw, maximum):
     if not raw:
         return None
-    cleaned = raw.replace("%", "").replace(",", "").strip()
     try:
-        return Decimal(cleaned)
+        value = Decimal(raw.strip())
     except (InvalidOperation, ValueError):
         return None
+    return value if value.is_finite() and 0 <= value <= maximum else None
 
 
-def _parse_int(raw: str | None) -> int | None:
+def _annual_income(raw):
     if not raw:
         return None
-    digits = "".join(ch for ch in raw if ch.isdigit())
-    return int(digits) if digits else None
+    value = _decimal(raw, 2_147_483_647)
+    return int(value) if value is not None and value == value.to_integral_value() else None
 
 
-def evaluate_application(application, *, actor=None, trigger: str = EvaluationRecord.Trigger.SUBMISSION) -> EvaluationRecord:
-    """Recompute academic percentage/income from verified documents and update rule engine status."""
-    scheme = application.scheme
+def _percentage(fields, profiles=None):
+    for doc_type in (DocumentType.MARKSHEET_12TH, DocumentType.MARKSHEET_10TH):
+        if profiles and doc_type in profiles:
+            reviewed = {field: value for (kind, field), value in fields.items() if kind == doc_type}
+            if reviewed:
+                return grading_result(profiles[doc_type]["definition"], reviewed)
+            continue
+        obtained = _decimal(fields.get((doc_type, "marks_obtained")), 100_000)
+        possible = _decimal(fields.get((doc_type, "max_marks")), 100_000)
+        if obtained is not None or possible is not None:
+            if obtained is None or not possible or obtained > possible:
+                return None
+            return (obtained / possible * 100).quantize(Decimal("0.01"))
+        reviewed = _decimal(fields.get((doc_type, "percentage")), 100)
+        if reviewed is not None:
+            return reviewed.quantize(Decimal("0.01"))
+    return None
 
-    pct_raw = _effective_field_value(
-        application,
-        {"percentage", "aggregate_percentage", "marks_percentage"},
-        {DocumentType.MARKSHEET_12TH, DocumentType.MARKSHEET_10TH},
-    )
-    recomputed_pct = _parse_decimal(pct_raw)
-    if recomputed_pct is None:
-        marks_obtained = _parse_decimal(
-            _effective_field_value(application, {"marks_obtained"}, {DocumentType.MARKSHEET_12TH, DocumentType.MARKSHEET_10TH})
-        )
-        max_marks = _parse_decimal(
-            _effective_field_value(application, {"max_marks"}, {DocumentType.MARKSHEET_12TH, DocumentType.MARKSHEET_10TH})
-        )
-        if marks_obtained is not None and max_marks and max_marks > 0:
-            recomputed_pct = ((marks_obtained / max_marks) * Decimal("100")).quantize(Decimal("0.01"))
-    if recomputed_pct is None:
-        recomputed_pct = application.declared_percentage
 
-    income_raw = _effective_field_value(application, {"annual_income", "family_income"}, {DocumentType.INCOME_CERTIFICATE})
-    verified_income = _parse_int(income_raw)
-    if verified_income is None:
-        verified_income = application.declared_annual_income
+def evaluate_application(application, *, actor=None, trigger=EvaluationRecord.Trigger.SUBMISSION):
+    policy = application.policy_snapshot
+    documents, fields, sources = _reviewed_fields(application)
+    percentage = _percentage(fields, policy.get("grading_profiles"))
+    income = _annual_income(fields.get((DocumentType.INCOME_CERTIFICATE, "annual_income")))
+    inputs = {"percentage": str(percentage) if percentage is not None else None, "annual_income": income}
+    category = fields.get((DocumentType.CASTE_CERTIFICATE, "category_code"), "").strip()
+    inputs["category_code"] = category.upper() or None
+    if "governed_policy" in policy:
+        result, tree = evaluate_rules(policy["governed_policy"], inputs)
+        return _record(application, actor, trigger, percentage, income, result, [tree], {
+            "inputs": inputs, "provenance": sources, "policy": policy, "evaluator": EVALUATOR_VERSION,
+        })
 
-    doc_types_present = set(application.documents.values_list("doc_type", flat=True))
+    result, checks = _legacy_result(policy, documents, fields, percentage, income)
+    return _record(application, actor, trigger, percentage, income, result, checks, {})
+
+
+def _legacy_result(policy, documents, fields, percentage, income):
     checks = []
-    passed_all = True
+    incomplete = not bool(policy)
 
-    if scheme.min_percentage is not None:
-        merit_ok = recomputed_pct is not None and recomputed_pct >= scheme.min_percentage
-        checks.append(
-            {
-                "rule": "MIN_PERCENTAGE",
-                "required": float(scheme.min_percentage),
-                "actual": float(recomputed_pct) if recomputed_pct is not None else None,
-                "passed": merit_ok,
-            }
-        )
-        if not merit_ok:
-            passed_all = False
+    requirements = (
+        ("MIN_PERCENTAGE", _decimal(policy.get("minimum_percentage"), 100), percentage, lambda actual, required: actual >= required),
+        ("MAX_ANNUAL_INCOME", policy.get("maximum_income"), income, lambda actual, required: actual <= required),
+    )
+    for rule, threshold, measured, accepts in requirements:
+        if threshold is None:
+            continue
+        passed = None if measured is None else accepts(measured, threshold)
+        incomplete |= measured is None
+        checks.append({
+            "rule": rule, "threshold": float(threshold), "actual": None if measured is None else float(measured),
+            "passed": passed, "evidence": "human_review" if measured is not None else "pending_review",
+        })
 
-    if scheme.max_annual_income is not None:
-        income_ok = verified_income is not None and verified_income <= scheme.max_annual_income
-        checks.append(
-            {
-                "rule": "MAX_ANNUAL_INCOME",
-                "required_lte": scheme.max_annual_income,
-                "actual": verified_income,
-                "passed": income_ok,
-            }
-        )
-        if not income_ok:
-            passed_all = False
+    missing = []
+    if policy.get("requires_income_cert") and (DocumentType.INCOME_CERTIFICATE not in documents or income is None):
+        missing.append(DocumentType.INCOME_CERTIFICATE)
+    if policy.get("requires_category_cert") and not fields.get((DocumentType.CASTE_CERTIFICATE, "category_code")):
+        missing.append(DocumentType.CASTE_CERTIFICATE)
+    if missing:
+        checks.append({"rule": "REQUIRED_REVIEWED_EVIDENCE", "missing": missing, "passed": False})
 
-    missing_docs = []
-    if scheme.requires_income_cert and DocumentType.INCOME_CERTIFICATE not in doc_types_present:
-        missing_docs.append(DocumentType.INCOME_CERTIFICATE)
-    if scheme.requires_category_cert and DocumentType.CASTE_CERTIFICATE not in doc_types_present:
-        missing_docs.append(DocumentType.CASTE_CERTIFICATE)
-    if missing_docs:
-        checks.append({"rule": "REQUIRED_DOCUMENTS", "missing": missing_docs, "passed": False})
-        result = "REVIEW_REQUIRED" if passed_all else "INELIGIBLE"
+    if incomplete or missing:
+        result = "REVIEW_REQUIRED"
     else:
-        result = "ELIGIBLE" if passed_all else "INELIGIBLE"
+        result = "ELIGIBLE" if all(row["passed"] for row in checks) else "INELIGIBLE"
+    return result, checks
 
-    application.recomputed_percentage = recomputed_pct
+
+def _record(application, actor, trigger, percentage, income, result, checks, snapshot):
+    policy = application.policy_snapshot
+    differences = []
+    for name, declared, reviewed in (
+        ("percentage", application.declared_percentage, percentage),
+        ("annual_income", application.declared_annual_income, income),
+    ):
+        if declared is not None and reviewed is not None and declared != reviewed:
+            differences.append({"field": name, "declared": str(declared), "reviewed": str(reviewed)})
+    application.recomputed_percentage = percentage
     application.rule_engine_result = result
-    application.rule_engine_notes = {"checks": checks, "verified_income": verified_income}
+    application.rule_engine_notes = {
+        "checks": checks, "reviewed_income": income, "policy_version": policy.get("version"),
+        "reportedDifferences": differences,
+    }
     application.save(update_fields=["recomputed_percentage", "rule_engine_result", "rule_engine_notes", "updated_at"])
-
     return EvaluationRecord.objects.create(
-        application=application,
-        evaluated_by=actor,
-        trigger=trigger,
-        recomputed_percentage=recomputed_pct,
-        verified_annual_income=verified_income,
-        result=result,
-        checks_json={"checks": checks},
+        application=application, evaluated_by=actor, trigger=trigger,
+        recomputed_percentage=percentage, verified_annual_income=income,
+        result=result, checks_json={"checks": checks, "policy_version": policy.get("version")},
+        input_snapshot=snapshot,
     )

@@ -30,8 +30,10 @@ VALID_TRANSITIONS = {
         EmailOutbox.STATUS_DEAD_LETTERED,
     },
     EmailOutbox.STATUS_ACCEPTED: {
+        EmailOutbox.STATUS_DELIVERED,
         EmailOutbox.STATUS_BOUNCED,
     },
+    EmailOutbox.STATUS_DELIVERED: {EmailOutbox.STATUS_BOUNCED},
     EmailOutbox.STATUS_FAILED: set(),
     EmailOutbox.STATUS_DEAD_LETTERED: set(),
     EmailOutbox.STATUS_BOUNCED: set(),

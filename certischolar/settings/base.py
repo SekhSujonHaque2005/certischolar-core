@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import dj_database_url
+from corsheaders.defaults import default_headers
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
 
@@ -26,6 +27,7 @@ _load_dotenv(BASE_DIR / ".env")
 
 TESTING = "pytest" in sys.modules
 DEBUG = TESTING or os.getenv("DJANGO_DEBUG", "").strip().lower() in {"1", "true", "yes"}
+DJANGO_ADMIN_ENABLED = os.getenv("DJANGO_ADMIN_ENABLED", "true" if DEBUG else "false").strip().lower() in {"1", "true", "yes"}
 
 def _csv_env(name: str, default: str = "") -> list[str]:
     raw = os.getenv(name, default)
@@ -42,6 +44,8 @@ if not SECRET_KEY:
 ALLOWED_HOSTS = _csv_env("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1")
 CSRF_TRUSTED_ORIGINS = _csv_env("DJANGO_CSRF_TRUSTED_ORIGINS")
 CORS_ALLOWED_ORIGINS = _csv_env("DJANGO_CORS_ALLOWED_ORIGINS")
+CORS_ALLOW_HEADERS = (*default_headers, "if-match", "idempotency-key")
+CORS_EXPOSE_HEADERS = ["ETag", "Idempotency-Replayed", "Location", "X-Request-ID"]
 
 INSTALLED_APPS = [
     "django.contrib.admin",
@@ -49,10 +53,12 @@ INSTALLED_APPS = [
     "django.contrib.contenttypes",
     "django.contrib.sessions",
     "django.contrib.messages",
+    "apps.identity",  # Register the schema-checking runserver ahead of staticfiles.
     "django.contrib.staticfiles",
     "corsheaders",
     "rest_framework",
-    "apps.identity",
+    "apps.institutions",
+    "apps.exchange",
     "apps.marketplace",
     "apps.schemes",
     "apps.documents",
@@ -64,6 +70,7 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "certischolar.api.APIBoundaryMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",
     "corsheaders.middleware.CorsMiddleware",
@@ -73,6 +80,11 @@ MIDDLEWARE = [
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
 ]
+
+DATA_UPLOAD_MAX_MEMORY_SIZE = 256 * 1024
+DATA_UPLOAD_MAX_NUMBER_FIELDS = 50
+DATA_UPLOAD_MAX_NUMBER_FILES = 1
+FILE_UPLOAD_MAX_MEMORY_SIZE = 256 * 1024
 
 ROOT_URLCONF = "certischolar.urls"
 
@@ -95,7 +107,7 @@ TEMPLATES = [
 WSGI_APPLICATION = "certischolar.wsgi.application"
 ASGI_APPLICATION = "certischolar.asgi.application"
 
-DATABASE_URL = "" if TESTING else os.getenv("DATABASE_URL", "").strip()
+DATABASE_URL = os.getenv("TEST_DATABASE_URL" if TESTING else "DATABASE_URL", "").strip()
 if DATABASE_URL:
     DATABASES = {
         "default": dj_database_url.parse(
@@ -104,13 +116,15 @@ if DATABASE_URL:
             conn_health_checks=True,
         )
     }
-else:
+elif DEBUG:
     DATABASES = {
         "default": {
             "ENGINE": "django.db.backends.sqlite3",
             "NAME": BASE_DIR / "db.sqlite3",
         }
     }
+else:
+    raise RuntimeError("DATABASE_URL is required in production.")
 
 AUTH_USER_MODEL = "identity.User"
 
@@ -135,7 +149,8 @@ if DEBUG:
     STATIC_ROOT.mkdir(parents=True, exist_ok=True)
 STORAGES = {
     "staticfiles": {
-        "BACKEND": "whitenoise.storage.CompressedManifestStaticFilesStorage",
+        "BACKEND": "django.contrib.staticfiles.storage.StaticFilesStorage" if TESTING
+        else "whitenoise.storage.CompressedManifestStaticFilesStorage",
     },
 }
 
@@ -143,14 +158,59 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 if not DEBUG:
+    if DATABASES["default"]["ENGINE"] != "django.db.backends.postgresql":
+        raise RuntimeError("Core requires PostgreSQL in production.")
+    SECURE_SSL_REDIRECT = True
+    SECURE_REDIRECT_EXEMPT = [r"^healthz$", r"^readyz$"]
+    SECURE_HSTS_SECONDS = 31_536_000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = os.getenv("DJANGO_HSTS_INCLUDE_SUBDOMAINS", "").lower() in {"1", "true", "yes"}
+    SECURE_HSTS_PRELOAD = os.getenv("DJANGO_HSTS_PRELOAD", "").lower() in {"1", "true", "yes"}
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
 
+LOGGING = {
+    "version": 1,
+    "disable_existing_loggers": False,
+    "formatters": {"api": {"format": "%(asctime)s %(levelname)s %(name)s %(message)s"}},
+    "handlers": {"api_console": {"class": "logging.StreamHandler", "formatter": "api"}},
+    "loggers": {"certischolar.api": {"handlers": ["api_console"], "level": "INFO", "propagate": False}},
+}
+
 CORE_INTERNAL_SECRET = os.getenv("CORE_INTERNAL_SECRET", "").strip()
-AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "").strip() or CORE_INTERNAL_SECRET
+AUTH_JWT_SECRET = os.getenv("AUTH_JWT_SECRET", "").strip()
+AUTH_PORTAL_ISSUER = os.getenv("AUTH_PORTAL_ISSUER", "https://auth.test" if TESTING else "").strip()
 OIDC_REQUIRED_ACR = os.getenv("OIDC_REQUIRED_ACR", "").strip()
-INTERNAL_ENGINE_SECRET = os.getenv("INTERNAL_ENGINE_SECRET", "").strip() or CORE_INTERNAL_SECRET
+OIDC_ISSUER = os.getenv("OIDC_ISSUER", "").strip()
+REGISTRATION_NOTICE_VERSION = os.getenv("REGISTRATION_NOTICE_VERSION", "local-preview" if DEBUG else "").strip()
+REQUIRE_APPROVED_SCHEME_POLICY = not DEBUG
+INTERNAL_ENGINE_SECRET = os.getenv("INTERNAL_ENGINE_SECRET", "").strip()
 OUTBOX_ENCRYPTION_KEY = os.getenv("OUTBOX_ENCRYPTION_KEY", "").strip()
+DOCUMENT_STORAGE = os.getenv("DOCUMENT_STORAGE", "database" if DEBUG else "disabled").strip()
+DOCUMENT_S3_BUCKET = os.getenv("DOCUMENT_S3_BUCKET", "").strip()
+DOCUMENT_S3_ENDPOINT = os.getenv("DOCUMENT_S3_ENDPOINT", "").strip()
+DOCUMENT_S3_REGION = os.getenv("DOCUMENT_S3_REGION", "").strip()
+DOCUMENT_S3_KMS_KEY = os.getenv("DOCUMENT_S3_KMS_KEY", "").strip()
+DOCUMENT_B2_BUCKET = os.getenv("DOCUMENT_B2_BUCKET", "").strip()
+DOCUMENT_B2_REGION = os.getenv("DOCUMENT_B2_REGION", "").strip()
+DOCUMENT_B2_KEY_ID = os.getenv("DOCUMENT_B2_KEY_ID", "").strip()
+DOCUMENT_B2_APPLICATION_KEY = os.getenv("DOCUMENT_B2_APPLICATION_KEY", "").strip()
+DOCUMENT_CLAMD_SOCKET = os.getenv("DOCUMENT_CLAMD_SOCKET", "").strip()
+DOCUMENT_OCR_ENABLED = os.getenv("DOCUMENT_OCR_ENABLED", "").strip().lower() in {"1", "true", "yes"}
+DOCUMENT_OCR_LANGUAGES = os.getenv("DOCUMENT_OCR_LANGUAGES", "eng+hin+pan").strip()
+DOCUMENT_OCR_MODEL_DIR = os.getenv("DOCUMENT_OCR_MODEL_DIR", "").strip()
+DOCUMENT_CREDENTIAL_TRUST_CONFIG = os.getenv("DOCUMENT_CREDENTIAL_TRUST_CONFIG", "").strip()
+DOCUMENT_VERIFICATION_SANDBOX = os.getenv("DOCUMENT_VERIFICATION_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+if DOCUMENT_VERIFICATION_SANDBOX and not DEBUG:
+    raise RuntimeError("The verification sandbox requires a local development configuration.")
+PARTNER_EXCHANGE_SANDBOX = os.getenv("PARTNER_EXCHANGE_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+if PARTNER_EXCHANGE_SANDBOX and not DEBUG:
+    raise RuntimeError("The partner sandbox requires a local development configuration.")
+SOURCE_INGESTION_SANDBOX = os.getenv("SOURCE_INGESTION_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
+if SOURCE_INGESTION_SANDBOX and not DEBUG:
+    raise RuntimeError("The source ingestion sandbox requires a local development configuration.")
+STUDENT_PORTAL_URL = os.getenv("STUDENT_PORTAL_URL", "").strip()
+REVIEWER_PORTAL_URL = os.getenv("REVIEWER_PORTAL_URL", "").strip()
+COMMITTEE_PORTAL_URL = os.getenv("COMMITTEE_PORTAL_URL", "").strip()
 NOTIFY_REDIS_URL = "" if TESTING else os.getenv("NOTIFY_REDIS_URL", "").strip()
 NOTIFY_DISPATCH_STREAM = os.getenv("NOTIFY_DISPATCH_STREAM", "certischolar:notify:dispatch").strip()
 BREVO_WEBHOOK_SECRET = os.getenv("BREVO_WEBHOOK_SECRET", "").strip()

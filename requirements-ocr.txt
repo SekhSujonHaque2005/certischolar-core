@@ -1,0 +1,5 @@
+pypdfium2==5.15.2
+Pillow>=11,<13
+rapidocr==3.10.0
+onnxruntime==1.32.0
+pyHanko==0.38.1

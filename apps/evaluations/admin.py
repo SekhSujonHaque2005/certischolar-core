@@ -1,10 +1,12 @@
 from django.contrib import admin
 
+from certischolar.admin import ReadOnlyRecordAdmin
+
 from .models import EvaluationRecord
 
 
 @admin.register(EvaluationRecord)
-class EvaluationRecordAdmin(admin.ModelAdmin):
+class EvaluationRecordAdmin(ReadOnlyRecordAdmin):
     list_display = (
         "created_at",
         "application",
@@ -27,9 +29,3 @@ class EvaluationRecordAdmin(admin.ModelAdmin):
         "checks_json",
         "created_at",
     )
-
-    def has_add_permission(self, request):
-        return False
-
-    def has_change_permission(self, request, obj=None):
-        return False

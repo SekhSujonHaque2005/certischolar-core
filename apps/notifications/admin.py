@@ -1,12 +1,18 @@
+from datetime import timedelta
+
 from django.contrib import admin
+from django.db import transaction
+from django.utils import timezone
 from django.utils.html import format_html
 
-from .models import EmailOutbox
+from certischolar.admin import ReadOnlyRecordAdmin
+
+from .models import EmailOutbox, OutboxReplayRequest
 from .publisher import publish_outbox_to_stream
 
 
 @admin.register(EmailOutbox)
-class EmailOutboxAdmin(admin.ModelAdmin):
+class EmailOutboxAdmin(ReadOnlyRecordAdmin):
     list_display = (
         "id_short",
         "to_email",
@@ -21,13 +27,10 @@ class EmailOutboxAdmin(admin.ModelAdmin):
     )
     list_filter = ("status", "priority", "provider_name", "template_name", "created_at")
     search_fields = ("id", "to_email", "template_name", "provider_message_id")
-    readonly_fields = (
-        "id",
-        "encrypted_secret",
-        "created_at",
-        "updated_at",
-        "last_published_at",
-        "accepted_at",
+    fields = (
+        "id", "to_email", "template_name", "status", "priority", "provider_name",
+        "provider_message_id", "attempt_count", "last_published_at", "next_attempt_at",
+        "accepted_at", "expires_at", "created_at", "updated_at",
     )
     ordering = ("-created_at",)
     actions = ["republish_to_stream"]
@@ -61,10 +64,31 @@ class EmailOutboxAdmin(admin.ModelAdmin):
             obj.status.replace("_", " "),
         )
 
-    @admin.action(description="Re-publish selected jobs to Redis Stream")
+    def has_view_permission(self, request, obj=None):
+        return request.user.is_superuser
+
+    def has_replay_permission(self, request):
+        return request.user.is_superuser
+
+    @admin.action(permissions=["replay"], description="Recover pending or stale published jobs")
     def republish_to_stream(self, request, queryset):
+        if not self.has_replay_permission(request):
+            from django.core.exceptions import PermissionDenied
+            raise PermissionDenied
         count = 0
-        for row in queryset:
-            if not row.is_terminal() and publish_outbox_to_stream(row.id):
+        now = timezone.now()
+        stale = now - timedelta(minutes=2)
+        for job_id in queryset.order_by("pk").values_list("pk", flat=True)[:100]:
+            with transaction.atomic():
+                row = EmailOutbox.objects.select_for_update().get(pk=job_id)
+                eligible = row.status == EmailOutbox.STATUS_PENDING or (
+                    row.status == EmailOutbox.STATUS_PUBLISHED and (row.last_published_at or row.created_at) <= stale
+                )
+                if not eligible or (row.expires_at and row.expires_at <= now):
+                    continue
+                if row.replay_requests.filter(requested_at__gt=stale).exists():
+                    continue
+                OutboxReplayRequest.objects.create(job=row, requested_by=request.user, status_before=row.status)
+                transaction.on_commit(lambda oid=row.pk: publish_outbox_to_stream(oid))
                 count += 1
-        self.message_user(request, f"Re-published {count} email job(s) to Redis Stream.")
+        self.message_user(request, f"Recorded {count} outbox recovery request(s).")

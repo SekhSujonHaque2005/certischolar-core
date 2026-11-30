@@ -10,7 +10,7 @@ from django.test import override_settings
 from django.utils import timezone
 
 from apps.identity.models import User
-from apps.notifications.models import EmailOutbox
+from apps.notifications.models import EmailOutbox, ProviderDeliveryReceipt
 from apps.notifications.publisher import queue_email_notification
 
 
@@ -109,6 +109,26 @@ def test_resend_svix_webhook_marks_outbox_bounced(client):
     assert res.status_code == 200
     row.refresh_from_db()
     assert row.status == EmailOutbox.STATUS_BOUNCED
+
+
+@pytest.mark.django_db
+@override_settings(INTERNAL_ENGINE_SECRET="engine-secret-test", BREVO_WEBHOOK_SECRET="webhook-secret-test")
+def test_delivery_receipt_received_before_acceptance_survives_and_deduplicates(client):
+    row = EmailOutbox.objects.create(to_email="recipient@example.test", template_name="application_submitted")
+    path = "/api/v1/webhooks/notify/brevo/"
+    payload = {"message-id": "local-receipt", "event": "delivered"}
+    headers = {"HTTP_X_WEBHOOK_SECRET": "webhook-secret-test"}
+    assert client.post(path, payload, content_type="application/json", **headers).json()["duplicate"] is False
+    assert client.post(path, payload, content_type="application/json", **headers).json()["duplicate"] is True
+    assert ProviderDeliveryReceipt.objects.filter(applied_at__isnull=True).count() == 1
+
+    status = client.post(
+        f"/internal/v1/notify/job/{row.id}/status/",
+        {"status": "accepted", "provider": "brevo", "provider_message_id": "local-receipt"},
+        content_type="application/json", **ENGINE_HEADERS,
+    )
+    assert status.json()["status"] == EmailOutbox.STATUS_DELIVERED
+    assert ProviderDeliveryReceipt.objects.filter(applied_at__isnull=False).count() == 1
 
 
 @pytest.mark.django_db

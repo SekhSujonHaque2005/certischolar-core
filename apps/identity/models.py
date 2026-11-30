@@ -71,6 +71,8 @@ class User(AbstractBaseUser, PermissionsMixin):
     last_login_ip = models.GenericIPAddressField(null=True, blank=True)
     last_login_provider = models.CharField(max_length=24, blank=True)
     login_count = models.PositiveIntegerField(default=0)
+    password_failed_attempts = models.PositiveSmallIntegerField(default=0)
+    password_locked_until = models.DateTimeField(null=True, blank=True)
     admin_notes = models.TextField(blank=True)
     tenant_id = models.CharField(max_length=64, default="lpu-main")
     email_verified = models.BooleanField(default=False)
@@ -102,9 +104,17 @@ class User(AbstractBaseUser, PermissionsMixin):
             self.reg_id = cleaned or None
         super().save(*args, **kwargs)
 
+    @property
+    def session_version(self) -> str:
+        revoked_at = self.session_revoked_before
+        if revoked_at is None:
+            return "0"
+        return str(int(revoked_at.timestamp()) * 1_000_000 + revoked_at.microsecond)
+
     def to_claims(self) -> dict:
         return {
             "user_id": str(self.id),
+            "session_version": self.session_version,
             "tenant_id": self.tenant_id,
             "email": self.email,
             "reg_id": self.reg_id or "",
@@ -137,6 +147,16 @@ class PasswordResetToken(models.Model):
 
     def __str__(self) -> str:
         return f"ResetToken({self.user.email}, used={self.used_at is not None})"
+
+
+class EnrollmentConsent(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name="enrollment_consents")
+    notice_version = models.CharField(max_length=64)
+    accepted_at = models.DateTimeField(auto_now_add=True)
+    request_id = models.CharField(max_length=32)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=["user", "notice_version"], name="cs_enrollment_notice_unique")]
 
 
 class AuthAuditEvent(models.Model):

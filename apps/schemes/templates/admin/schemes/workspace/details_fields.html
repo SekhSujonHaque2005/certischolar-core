@@ -1,0 +1,5 @@
+<dl class="cs-definition">
+  {% for label, value in definition_fields %}
+  <div><dt>{{ label }}</dt><dd>{% include "admin/schemes/workspace/field_value.html" %}</dd></div>
+  {% endfor %}
+</dl>

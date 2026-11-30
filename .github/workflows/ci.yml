@@ -17,6 +17,18 @@ jobs:
   ci:
     name: Django Check, Migrate & Test
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: core_ci
+          POSTGRES_PASSWORD: local-ci-password
+          POSTGRES_DB: certischolar
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U core_ci -d certischolar"
+          --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
 
@@ -36,7 +48,23 @@ jobs:
           python manage.py check
           python manage.py makemigrations --check --dry-run
 
-      - name: Run pytest suite
+      - name: Run API suite against PostgreSQL
         env:
           DJANGO_DEBUG: "true"
+          TEST_DATABASE_URL: postgresql://core_ci:local-ci-password@127.0.0.1:5432/certischolar
         run: pytest -q
+
+      - name: Build the release images and test the native OCR worker
+        env:
+          DJANGO_DEBUG: "true"
+          TEST_DATABASE_URL: postgresql://core_ci:local-ci-password@127.0.0.1:5432/certischolar
+        run: |
+          docker build --tag certischolar-core:ci .
+          docker build --file Dockerfile.ocr --tag certischolar-ocr:ci .
+          mkdir -p staticfiles
+          docker run --rm --network host --cpus 1 --memory 2g \
+            --env DJANGO_DEBUG --env TEST_DATABASE_URL \
+            --mount "type=bind,source=$GITHUB_WORKSPACE,target=/workspace,readonly" \
+            --tmpfs /workspace/staticfiles:uid=10001,gid=10001,size=64m \
+            --workdir /workspace certischolar-ocr:ci \
+            sh -c 'python manage.py collectstatic --noinput >/dev/null && pytest -q -p no:cacheprovider tests/unit/test_document_intelligence.py'

@@ -1,0 +1,20 @@
+{% extends "admin/base_site.html" %}
+{% load static %}
+{% block bodyclass %}cs-scholarships{% endblock %}
+{% block extrastyle %}{{ block.super }}<link rel="stylesheet" href="{% static 'schemes/workspace.css' %}">{% endblock %}
+{% block nav-sidebar %}{% endblock %}
+{% block nav-breadcrumbs %}{% endblock %}
+{% block content_title %}{% endblock %}
+{% block content %}
+{% url "admin:schemes_scholarshipscheme_changelist" as workspace_url %}
+<div class="cs-workspace">
+  {% block workspace_breadcrumb %}
+  <nav class="cs-crumb" aria-label="Breadcrumb">
+    <a href="{% url 'admin:index' %}">Administration</a><span aria-hidden="true">/</span>
+    {% if title == "Scholarship workspace" %}<span aria-current="page">Scholarships</span>
+    {% else %}<a href="{{ workspace_url }}">Scholarships</a><span aria-hidden="true">/</span><span aria-current="page">{{ title }}</span>{% endif %}
+  </nav>
+  {% endblock %}
+  {% block workspace %}{% endblock %}
+</div>
+{% endblock %}

@@ -1,13 +1,14 @@
-from django.http import JsonResponse
 from django.views.decorators.http import require_GET
+
+from certischolar.api import page
 
 from .models import DonorTrust, GrantPledge
 
 
 @require_GET
 def list_trusts(request):
-    rows = [
-        {
+    rows = DonorTrust.objects.filter(is_verified=True).order_by("name", "id")
+    return page(request, rows, lambda t: {
             "id": str(t.id),
             "name": t.name,
             "slug": t.slug,
@@ -15,17 +16,15 @@ def list_trusts(request):
             "budgetInr": t.budget_inr,
             "disbursedInr": t.disbursed_inr,
             "isVerified": t.is_verified,
-        }
-        for t in DonorTrust.objects.filter(is_verified=True)
-    ]
-    return JsonResponse({"results": rows, "count": len(rows)})
+    })
 
 
 @require_GET
 def list_pledges(request):
-    qs = GrantPledge.objects.select_related("trust").filter(status=GrantPledge.PledgeStatus.ACTIVE)
-    rows = [
-        {
+    rows = GrantPledge.objects.select_related("trust").filter(
+        status=GrantPledge.PledgeStatus.ACTIVE, trust__is_verified=True
+    ).order_by("-created_at", "id")
+    return page(request, rows, lambda p: {
             "id": str(p.id),
             "trustName": p.trust.name,
             "schemeCode": p.scheme_code,
@@ -33,7 +32,4 @@ def list_pledges(request):
             "committedAmountInr": p.committed_amount_inr,
             "beneficiaryCap": p.beneficiary_cap,
             "status": p.status,
-        }
-        for p in qs
-    ]
-    return JsonResponse({"results": rows, "count": len(rows)})
+    })

@@ -8,6 +8,7 @@ from .models import AuthAuditEvent, PasswordResetToken, Role, User
 admin.site.site_header = "CertiScholar Institutional Admin"
 admin.site.site_title = "CertiScholar Core"
 admin.site.index_title = "CS-SRS-002 Operations & Identity Console"
+admin.site.index_template = "admin/console_index.html"
 
 
 class IdentityUserCreationForm(UserCreationForm):

@@ -1,0 +1,1 @@
+{% if value is True %}Yes{% elif value is False %}No{% elif value is None or value == "" %}None{% else %}{{ value|linebreaksbr }}{% endif %}

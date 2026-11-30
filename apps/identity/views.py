@@ -1,29 +1,46 @@
 """Internal gateway API endpoints bridging certischolar-auth to Django DB and Admin."""
 import hashlib
 import hmac
+import ipaddress
 import json
 import secrets
 from datetime import datetime, timedelta, timezone as dt_timezone
-from functools import wraps
+from functools import lru_cache, wraps
 
 from django.conf import settings
+from django.contrib.auth.hashers import make_password
 from django.core.exceptions import ValidationError
 from django.core.validators import validate_email
 from django.db import IntegrityError, connection, transaction
 from django.db.models import Q
+from django.db.migrations.loader import MigrationLoader
+from django.db.migrations.recorder import MigrationRecorder
 from django.http import JsonResponse
+from django.shortcuts import redirect
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
+from apps.documents.storage import private_storage_configured
+from apps.institutions.models import Institution, InstitutionEvent, StaffInvitation
 from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
+from certischolar.api import is_database_text, uuid_value
 
-from .authentication import is_privileged_user
-from .models import AuthAuditEvent, AuthProvider, PasswordResetToken, RevokedGatewaySession, Role, User
+from .authentication import is_privileged_user, resolve_portal_user
+from .models import AuthAuditEvent, AuthProvider, EnrollmentConsent, PasswordResetToken, RevokedGatewaySession, Role, User
 
 RESET_TTL_MINUTES = 10
 MAX_RESET_ATTEMPTS = 5
+MAX_PASSWORD_FAILURES = 5
+PASSWORD_LOCK_DURATION = timedelta(minutes=15)
+RESET_REQUEST_COOLDOWN = timedelta(minutes=1)
+IDENTITY_TEXT_FIELDS = {
+    "identifier": 254, "email": 254, "reg_id": 32, "name": 160, "password": 1024, "new_password": 1024,
+    "given_name": 80, "family_name": 80, "nickname": 80, "picture": 500, "iss": 255, "sub": 255,
+    "role": 24, "primary_role": 24, "tenant_id": 64, "acr": 120, "sid": 128, "user_id": 36,
+    "client_ip": 64, "user_agent": 1024, "event_type": 64, "outcome": 16, "provider": 32, "detail": 500, "code": 16,
+}
 SELF_SIGNUP_ROLES = {Role.STUDENT, Role.AGENCY}
 
 
@@ -57,12 +74,29 @@ def _audit(
 
 
 def _json_body(request) -> tuple[dict | None, JsonResponse | None]:
+    if request.content_type != "application/json":
+        return None, JsonResponse({"error": "Content-Type must be application/json."}, status=415)
     try:
         data = json.loads(request.body.decode("utf-8") or "{}")
-    except (UnicodeDecodeError, json.JSONDecodeError):
+    except (ValueError, RecursionError):
         return None, JsonResponse({"error": "Invalid JSON payload."}, status=400)
     if not isinstance(data, dict):
         return None, JsonResponse({"error": "JSON object required."}, status=400)
+    for name, limit in IDENTITY_TEXT_FIELDS.items():
+        if name in data and (not isinstance(data[name], str) or len(data[name]) > limit or not is_database_text(data[name])):
+            return None, JsonResponse({"error": f"Invalid {name}."}, status=400)
+    for name in ("dpdp_consent", "admin_verified", "revoke_all"):
+        if name in data and type(data[name]) is not bool:
+            return None, JsonResponse({"error": f"{name} must be a boolean."}, status=400)
+    for name, limit in (("auth_time", 4_102_444_800), ("ttl_seconds", 86_400)):
+        if name in data and (type(data[name]) is not int or not 0 <= data[name] <= limit):
+            return None, JsonResponse({"error": f"Invalid {name}."}, status=400)
+    groups = data.get("groups")
+    if groups is not None and (
+        not isinstance(groups, list) or len(groups) > 100
+        or any(not isinstance(group, str) or len(group) > 255 or not is_database_text(group) for group in groups)
+    ):
+        return None, JsonResponse({"error": "Invalid groups."}, status=400)
     return data, None
 
 
@@ -72,6 +106,10 @@ def _client_meta(payload: dict, request) -> tuple[str | None, str]:
         forwarded = request.META.get("HTTP_X_FORWARDED_FOR", "")
         ip = (forwarded.split(",")[0].strip() if forwarded else request.META.get("REMOTE_ADDR")) or None
     ua = (payload.get("user_agent") or request.META.get("HTTP_USER_AGENT") or "").strip()
+    try:
+        ip = str(ipaddress.ip_address(ip)) if ip else None
+    except ValueError:
+        ip = None
     return ip, ua
 
 
@@ -90,6 +128,11 @@ def require_internal_secret(view_fn):
 
 
 @require_GET
+def service_root(request):
+    return redirect("healthz")
+
+
+@require_GET
 def healthz(request):
     return JsonResponse(
         {
@@ -100,15 +143,34 @@ def healthz(request):
     )
 
 
+@lru_cache(maxsize=1)
+def required_migrations():
+    return frozenset(MigrationLoader(None).graph.leaf_nodes())
+
+
 @require_GET
 def readyz(request):
+    if not (settings.DEBUG or settings.TESTING) and (
+        not private_storage_configured(settings.DOCUMENT_STORAGE) or not settings.DOCUMENT_CLAMD_SOCKET
+    ):
+        return JsonResponse({"ready": False}, status=503)
     try:
-        with connection.cursor() as cursor:
-            cursor.execute("SELECT 1")
-            cursor.fetchone()
+        applied = MigrationRecorder(connection).applied_migrations()
+        if not required_migrations() <= applied.keys():
+            return JsonResponse({"ready": False}, status=503)
     except Exception:
         return JsonResponse({"ready": False}, status=503)
     return JsonResponse({"ready": True})
+
+
+@require_GET
+def portal_session(request):
+    user = resolve_portal_user(request)
+    return JsonResponse(
+        {"authenticated": user is not None},
+        status=200 if user is not None else 401,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @csrf_exempt
@@ -128,6 +190,11 @@ def register_account(request):
 
     if not email or not full_name or len(password) < 8:
         return JsonResponse({"error": "Valid email, full name, and 8+ character password are required."}, status=400)
+    if payload.get("dpdp_consent") is not True:
+        return JsonResponse({"error": "The registration privacy notice must be accepted."}, status=400)
+    notice = settings.REGISTRATION_NOTICE_VERSION
+    if not 0 < len(notice) <= 64:
+        return JsonResponse({"error": "Self-registration is unavailable."}, status=503)
     try:
         validate_email(email)
     except ValidationError:
@@ -139,6 +206,10 @@ def register_account(request):
     try:
         with transaction.atomic():
             now = timezone.now()
+            if StaffInvitation.objects.select_for_update(of=("self",)).filter(
+                email=email, closed_at__isnull=True, expires_at__gt=now,
+            ).first():
+                return JsonResponse({"error": "Use the institution's staff sign-in route for this account."}, status=409)
             user = User.objects.create_user(
                 email=email,
                 password=password,
@@ -152,6 +223,7 @@ def register_account(request):
                 last_login_provider=AuthProvider.PASSWORD,
                 login_count=1,
             )
+            EnrollmentConsent.objects.create(user=user, notice_version=notice, request_id=request.request_id)
             _audit(
                 "REGISTER",
                 "success",
@@ -180,6 +252,7 @@ def register_account(request):
 @csrf_exempt
 @require_POST
 @require_internal_secret
+@transaction.atomic
 def verify_credentials(request):
     payload, err = _json_body(request)
     if err:
@@ -194,9 +267,30 @@ def verify_credentials(request):
 
     normalized_email = identifier.lower()
     normalized_reg = identifier.upper()
-    user = User.objects.filter(Q(email=normalized_email) | Q(reg_id=normalized_reg)).first()
+    user = User.objects.select_for_update().filter(Q(email=normalized_email) | Q(reg_id=normalized_reg)).first()
+    now = timezone.now()
+    if user and user.password_locked_until and user.password_locked_until > now:
+        return JsonResponse(
+            {"error": "Too many password attempts. Try again later or use account recovery."},
+            status=429,
+            headers={"Retry-After": str(max(1, int((user.password_locked_until - now).total_seconds())))},
+        )
 
-    if not user or not user.is_active or not user.check_password(password):
+    valid = False
+    if user and user.is_active and user.has_usable_password():
+        valid = user.check_password(password)
+    else:
+        make_password(password)
+
+    if not valid:
+        if user and user.is_active and user.has_usable_password() and not is_privileged_user(user):
+            if user.password_locked_until:
+                user.password_failed_attempts = 0
+                user.password_locked_until = None
+            user.password_failed_attempts += 1
+            if user.password_failed_attempts >= MAX_PASSWORD_FAILURES:
+                user.password_locked_until = now + PASSWORD_LOCK_DURATION
+            user.save(update_fields=["password_failed_attempts", "password_locked_until", "updated_at"])
         _audit(
             "LOGIN_FAILED",
             "failed",
@@ -225,11 +319,16 @@ def verify_credentials(request):
             status=403,
         )
 
-    user.last_login = timezone.now()
+    user.last_login = now
     user.last_login_ip = ip
     user.last_login_provider = AuthProvider.PASSWORD
     user.login_count = (user.login_count or 0) + 1
-    user.save(update_fields=["last_login", "last_login_ip", "last_login_provider", "login_count", "updated_at"])
+    user.password_failed_attempts = 0
+    user.password_locked_until = None
+    user.save(update_fields=[
+        "last_login", "last_login_ip", "last_login_provider", "login_count",
+        "password_failed_attempts", "password_locked_until", "updated_at",
+    ])
     _audit(
         "LOGIN_SUCCESS",
         "success",
@@ -271,12 +370,16 @@ def sync_oidc_user(request):
 
     if not subject or not email or not oidc_issuer:
         return JsonResponse({"error": "OIDC issuer, subject, and email are required."}, status=400)
+    if settings.OIDC_ISSUER and oidc_issuer != settings.OIDC_ISSUER:
+        return JsonResponse({"error": "OIDC issuer is not trusted."}, status=403)
+    if Institution.objects.filter(pk=tenant_id, active=False).exists():
+        return JsonResponse({"error": "Institutional access is disabled."}, status=403)
     if default_role not in Role.values:
         default_role = Role.STUDENT
 
     now = timezone.now()
     with transaction.atomic():
-        user = User.objects.filter(oidc_issuer=oidc_issuer, oidc_subject=subject).first()
+        user = User.objects.select_for_update().filter(oidc_issuer=oidc_issuer, oidc_subject=subject).first()
         if not user and User.objects.filter(email=email).exists():
             _audit(
                 "OIDC_LINK_REQUIRED",
@@ -295,6 +398,8 @@ def sync_oidc_user(request):
                 status=409,
             )
         if user:
+            if user.tenant_id != tenant_id:
+                return JsonResponse({"error": "This external identity belongs to another institution."}, status=403)
             if not user.is_active:
                 _audit(
                     "OIDC_LOGIN",
@@ -345,6 +450,14 @@ def sync_oidc_user(request):
                 update_fields.append("full_name")
             user.save(update_fields=update_fields)
         else:
+            invite = None
+            if default_role in (Role.REVIEWER, Role.COMMITTEE, Role.ADMIN):
+                invite = StaffInvitation.objects.select_for_update(of=("self",)).filter(
+                    institution_id=tenant_id, institution__active=True, email=email, role=default_role,
+                    closed_at__isnull=True, expires_at__gt=now,
+                ).first()
+                if invite is None or not settings.OIDC_REQUIRED_ACR or oidc_acr != settings.OIDC_REQUIRED_ACR:
+                    return JsonResponse({"error": "An active institutional invitation and staff assurance are required."}, status=403)
             user = User.objects.create_user(
                 email=email,
                 password=None,
@@ -367,6 +480,13 @@ def sync_oidc_user(request):
                 last_login_provider=AuthProvider.OIDC,
                 login_count=1,
             )
+            if invite:
+                invite.accepted_by, invite.closed_at = user, now
+                invite.save(update_fields=["accepted_by", "closed_at"])
+                InstitutionEvent.objects.create(
+                    institution_id=invite.institution_id, actor=user, resource_id=str(invite.pk),
+                    kind="staff.invitation_accepted", request_id=request.request_id,
+                )
 
         _audit(
             "OIDC_LOGIN",
@@ -399,6 +519,8 @@ def link_oidc_account(request):
 
     if not subject or not oidc_issuer or not email:
         return JsonResponse({"error": "OIDC issuer, subject, and email are required."}, status=400)
+    if settings.OIDC_ISSUER and oidc_issuer != settings.OIDC_ISSUER:
+        return JsonResponse({"error": "OIDC issuer is not trusted."}, status=403)
 
     with transaction.atomic():
         conflict = User.objects.filter(oidc_issuer=oidc_issuer, oidc_subject=subject).exclude(email=email).first()
@@ -421,12 +543,14 @@ def link_oidc_account(request):
             )
             return JsonResponse({"error": "Account is already linked to a different SSO identity."}, status=409)
 
+        approver = resolve_portal_user(request) if admin_verified else None
+        if admin_verified and (
+            approver is None or approver.role != Role.ADMIN or approver.tenant_id != user.tenant_id or approver.id == user.id
+        ):
+            return JsonResponse({"error": "An independent institutional administrator must authorize linking."}, status=403)
         if not admin_verified:
             if is_privileged_user(user):
-                return JsonResponse(
-                    {"error": "Privileged staff account linking requires institutional administrator verification."},
-                    status=403,
-                )
+                return JsonResponse({"error": "Staff account linking requires administrator authorization."}, status=403)
             if not password or not user.check_password(password):
                 _audit(
                     "OIDC_LINK",
@@ -452,7 +576,7 @@ def link_oidc_account(request):
             provider=AuthProvider.OIDC,
             ip_address=ip,
             user_agent=ua,
-            detail=f"Explicitly linked OIDC identity (iss={oidc_issuer}).",
+            detail=f"Linked OIDC identity; approver={approver.id}." if approver else "Linked OIDC identity after password confirmation.",
         )
 
     return JsonResponse({"linked": True, "user": user.to_claims()})
@@ -471,13 +595,15 @@ def record_gateway_logout(request):
     user_id = (payload.get("user_id") or "").strip()
     email = (payload.get("email") or "").strip().lower()
     revoke_all = bool(payload.get("revoke_all", False))
+    if not sid:
+        return JsonResponse({"error": "sid is required."}, status=400)
     ttl_seconds = int(payload.get("ttl_seconds") or 900)
     ttl_seconds = max(60, min(ttl_seconds, 86400))
     ip, ua = _client_meta(payload, request)
 
     user = None
     if user_id:
-        user = User.objects.filter(id=user_id).first()
+        user = User.objects.filter(id=uuid_value(user_id, "user_id")).first()
     if not user and email:
         user = User.objects.filter(email=email).first()
 
@@ -508,6 +634,7 @@ def record_gateway_logout(request):
 @csrf_exempt
 @require_POST
 @require_internal_secret
+@transaction.atomic
 def request_password_reset(request):
     payload, err = _json_body(request)
     if err:
@@ -518,7 +645,7 @@ def request_password_reset(request):
     if not identifier:
         return JsonResponse({"error": "Email or registration ID is required."}, status=400)
 
-    user = User.objects.filter(
+    user = User.objects.select_for_update().filter(
         Q(email=identifier.lower()) | Q(reg_id=identifier.upper()),
         is_active=True,
     ).first()
@@ -547,31 +674,34 @@ def request_password_reset(request):
         )
         return JsonResponse({"issued": False})
 
+    if PasswordResetToken.objects.filter(user=user, created_at__gt=timezone.now() - RESET_REQUEST_COOLDOWN).exists():
+        return JsonResponse({"issued": False})
+
+    now = timezone.now()
     code = f"{secrets.randbelow(1_000_000):06d}"
-    with transaction.atomic():
-        PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(used_at=timezone.now())
-        PasswordResetToken.objects.create(
-            user=user,
-            code_hash=_hash_code(code),
-            expires_at=timezone.now() + timedelta(minutes=RESET_TTL_MINUTES),
-        )
-        outbox = queue_email_notification(
-            to_email=user.email,
-            template_name="password_reset",
-            recipient_name=user.full_name,
-            priority=EmailOutbox.PRIORITY_CRITICAL,
-            secret=code,
-            ttl_minutes=RESET_TTL_MINUTES,
-        )
-        _audit(
-            "PASSWORD_RESET_REQUEST",
-            "success",
-            user=user,
-            provider=AuthProvider.PASSWORD,
-            ip_address=ip,
-            user_agent=ua,
-            detail="Recovery code issued to durable notification outbox.",
-        )
+    PasswordResetToken.objects.filter(user=user, used_at__isnull=True).update(used_at=now)
+    PasswordResetToken.objects.create(
+        user=user,
+        code_hash=_hash_code(code),
+        expires_at=now + timedelta(minutes=RESET_TTL_MINUTES),
+    )
+    outbox = queue_email_notification(
+        to_email=user.email,
+        template_name="password_reset",
+        recipient_name=user.full_name,
+        priority=EmailOutbox.PRIORITY_CRITICAL,
+        secret=code,
+        ttl_minutes=RESET_TTL_MINUTES,
+    )
+    _audit(
+        "PASSWORD_RESET_REQUEST",
+        "success",
+        user=user,
+        provider=AuthProvider.PASSWORD,
+        ip_address=ip,
+        user_agent=ua,
+        detail="Recovery code issued to durable notification outbox.",
+    )
 
     return JsonResponse(
         {
@@ -599,9 +729,8 @@ def confirm_password_reset(request):
         return JsonResponse({"error": "Account identifier, recovery code, and 8+ character password are required."}, status=400)
 
     email = identifier.lower()
-    now = timezone.now()
     with transaction.atomic():
-        user = User.objects.filter(
+        user = User.objects.select_for_update().filter(
             Q(email=email) | Q(reg_id=identifier.upper()),
             is_active=True,
         ).first()
@@ -620,6 +749,7 @@ def confirm_password_reset(request):
                 {"error": "Privileged staff accounts must recover access through the institutional IdP."},
                 status=403,
             )
+        now = timezone.now()
         token = (
             PasswordResetToken.objects.select_for_update()
             .filter(user=user, used_at__isnull=True, expires_at__gt=now)
@@ -661,11 +791,13 @@ def confirm_password_reset(request):
 
         user.set_password(new_password)
         user.session_revoked_before = now
+        user.password_failed_attempts = 0
+        user.password_locked_until = None
+        fields = ["password", "session_revoked_before", "password_failed_attempts", "password_locked_until", "updated_at"]
         if user.auth_provider == AuthProvider.OIDC:
             user.auth_provider = AuthProvider.HYBRID
-            user.save(update_fields=["password", "auth_provider", "session_revoked_before", "updated_at"])
-        else:
-            user.save(update_fields=["password", "session_revoked_before", "updated_at"])
+            fields.append("auth_provider")
+        user.save(update_fields=fields)
 
         token.used_at = now
         token.save(update_fields=["used_at"])

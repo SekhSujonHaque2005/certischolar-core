@@ -1,0 +1,47 @@
+{% extends "admin/schemes/workspace/base.html" %}
+{% load log %}
+{% block workspace_breadcrumb %}{% endblock %}
+{% block workspace %}
+<header class="cs-hero">
+  <div>
+    <h1>Institution administration</h1>
+    <p class="cs-lead">Manage scholarships and institutional records from the operations console.</p>
+  </div>
+  {% if perms.schemes.view_scholarshipscheme or perms.schemes.change_scholarshipscheme %}
+  <a class="cs-button cs-primary" href="{{ workspace_url }}">Open scholarship workspace <span aria-hidden="true">&rsaquo;</span></a>
+  {% endif %}
+</header>
+<div class="cs-console">
+  <section aria-labelledby="cs-directory">
+    <h2 id="cs-directory">Operations directory</h2>
+    <div class="cs-directory">
+      {% for app in app_list %}
+      <section class="cs-panel cs-pane" aria-label="{{ app.name }}">
+        <h3>{{ app.name }}</h3>
+        <ul class="cs-directory-links">
+          {% for model in app.models %}
+          <li>
+            {% if model.admin_url %}<a href="{{ model.admin_url }}">{{ model.name }}</a>{% else %}<span>{{ model.name }}</span>{% endif %}
+            {% if model.add_url %}<a class="cs-directory-add" href="{{ model.add_url }}" aria-label="Add {{ model.object_name }}">Add</a>{% endif %}
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% empty %}<p>You have no operations permissions.</p>{% endfor %}
+    </div>
+  </section>
+  <section class="cs-panel cs-pane">
+    <h2>Your admin activity</h2>
+    {% get_admin_log 6 as recent_entries for_user user %}
+    <ul class="cs-timeline">
+      {% for entry in recent_entries %}
+      <li>
+        {% if entry.get_admin_url and not entry.is_deletion %}<a href="{{ entry.get_admin_url }}">{{ entry.object_repr }}</a>
+        {% else %}<strong>{{ entry.object_repr }}</strong>{% endif %}
+        <p>{% if entry.is_addition %}Added{% elif entry.is_change %}Updated{% else %}Deleted{% endif %} · {{ entry.action_time|date:"d M Y, H:i" }}</p>
+      </li>
+      {% empty %}<li>No recent actions recorded.</li>{% endfor %}
+    </ul>
+  </section>
+</div>
+{% endblock %}
