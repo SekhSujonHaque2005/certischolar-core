@@ -13,7 +13,8 @@ COPY . .
 
 RUN DJANGO_DEBUG=true python manage.py collectstatic --noinput
 
-RUN useradd --system --uid 10001 --user-group certischolar
+RUN useradd --system --create-home --uid 10001 --user-group certischolar
+ENV HOME=/tmp
 USER certischolar
 EXPOSE 8000
 
