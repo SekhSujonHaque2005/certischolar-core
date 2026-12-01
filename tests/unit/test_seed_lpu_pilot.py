@@ -27,6 +27,10 @@ def test_seed_lpu_pilot_works_in_production_and_shows_with_include_demo_false(cl
     assert all(image_urls)
     assert len(set(image_urls)) == 6
 
+    ScholarshipScheme.objects.filter(code="lpu-ews-aid-2027").update(image_url="")
+    call_command("seed_lpu_pilot", if_empty=True)
+    assert ScholarshipScheme.objects.get(code="lpu-ews-aid-2027").image_url == "/images/card-design.jpg"
+
 
 @pytest.mark.django_db
 def test_seed_lpu_pilot_with_accounts_and_password_guard():

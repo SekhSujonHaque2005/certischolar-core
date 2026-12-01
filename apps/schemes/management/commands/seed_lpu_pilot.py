@@ -261,6 +261,11 @@ class Command(BaseCommand):
             schemes_ready = ScholarshipScheme.objects.filter(code__in=[s["code"] for s in PILOT_SCHEMES]).exists()
             accounts_ready = (not with_accounts) or User.objects.filter(email=PILOT_USERS[0]["email"]).exists()
             if schemes_ready and accounts_ready:
+                for raw in PILOT_SCHEMES:
+                    ScholarshipScheme.objects.filter(code=raw["code"], image_url="").update(image_url=raw["image_url"])
+                OpportunityVersion.objects.filter(authority_reference="CSR-2027-LPU-01", image_url="").update(
+                    image_url="/images/lerova-magazine.jpg"
+                )
                 self.stdout.write("Pilot seed records already present; skipping --if-empty seed.")
                 return
 
