@@ -156,10 +156,11 @@ def shortlist_collection(request):
 @require_http_methods(["POST", "DELETE"])
 @require_roles(Role.STUDENT)
 def shortlist_item(request, code: str):
-    scheme = get_object_or_404(public_schemes(), code=code)
     if request.method == "DELETE":
+        scheme = get_object_or_404(ScholarshipScheme, code=code)
         SchemeShortlist.objects.filter(user=request.portal_user, scheme=scheme).delete()
         return JsonResponse({"shortlisted": False, "code": scheme.code})
+    scheme = get_object_or_404(public_schemes(), code=code)
     SchemeShortlist.objects.get_or_create(user=request.portal_user, scheme=scheme)
     return JsonResponse({"shortlisted": True, "code": scheme.code}, status=201)
 
