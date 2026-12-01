@@ -64,6 +64,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": False,
         "quota_seats": 400,
         "tags": ["Undergraduate", "Merit-Based", "LPUNEST"],
+        "image_url": "/images/card-code.jpg",
         "description": "Tuition waiver for incoming and continuing B.Tech and honours scholars meeting LPUNEST and qualifying board percentile thresholds.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -86,6 +87,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": False,
         "quota_seats": 300,
         "tags": ["EWS", "Need-Based", "Income Verified"],
+        "image_url": "/images/card-design.jpg",
         "description": "Financial support for students from economically weaker households with verified annual family income under INR 2.5L.",
         "trust_slug": "lpu-inclusion-csr-trust-2027",
     },
@@ -108,6 +110,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": False,
         "quota_seats": 150,
         "tags": ["Teacher Wards", "Armed Forces", "Paramilitary"],
+        "image_url": "/images/card-finance.jpg",
         "description": "Institutional fee waiver supporting dependents of educators, armed forces personnel, and paramilitary service members.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -130,6 +133,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": False,
         "quota_seats": 100,
         "tags": ["National Medalists", "State Champions", "Sports"],
+        "image_url": "/images/card-business.jpg",
         "description": "Fee waiver and residential support for verified national and state sports medalists and cultural awardees.",
         "trust_slug": None,
     },
@@ -152,6 +156,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": True,
         "quota_seats": 500,
         "tags": ["SC/ST", "Post-Matric", "DigiLocker"],
+        "image_url": "/images/card-data.jpg",
         "description": "Statutory fee support coordinated through institutional verification for eligible post-matric scholarship applicants.",
         "trust_slug": "lpu-inclusion-csr-trust-2027",
     },
@@ -174,6 +179,7 @@ PILOT_SCHEMES = [
         "requires_category_cert": False,
         "quota_seats": 60,
         "tags": ["Research Fellowship", "IEEE/Scopus", "Honours"],
+        "image_url": "/images/card-marketing.jpg",
         "description": "Term fellowship and lab compute allocation for undergraduate researchers publishing peer-reviewed technical work.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -282,6 +288,9 @@ class Command(BaseCommand):
             data["sponsor_trust"] = trusts.get(trust_slug)
             data["institution"] = lpu
             data["is_active"] = True
+            existing_scheme = ScholarshipScheme.objects.filter(code=data["code"]).only("image_url").first()
+            if existing_scheme and existing_scheme.image_url and not existing_scheme.image_url.startswith("/images/"):
+                data["image_url"] = existing_scheme.image_url
             scheme, _ = ScholarshipScheme.objects.update_or_create(code=data["code"], defaults=data)
             schemes[scheme.code] = scheme
             if scheme.sponsor_trust:
@@ -397,6 +406,7 @@ class Command(BaseCommand):
                     "description": "External CSR tuition stipend complementing institutional LPUNEST and EWS waivers for first-generation STEM undergraduates.",
                     "benefit": "INR 75,000 Annual External Grant",
                     "application_url": "https://certischolar.company/scholarships",
+                    "image_url": "/images/lerova-magazine.jpg",
                     "deadline": date(2027, 5, 30),
                     "minimum_percentage": Decimal("70.00"),
                     "maximum_income": 300000,

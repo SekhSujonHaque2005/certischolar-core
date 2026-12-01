@@ -21,7 +21,11 @@ def test_seed_lpu_pilot_works_in_production_and_shows_with_include_demo_false(cl
 
     res = client.get("/api/v1/schemes/?open_only=true&include_demo=false")
     assert res.status_code == 200
-    assert res.json()["count"] == 6
+    payload = res.json()
+    assert payload["count"] == 6
+    image_urls = [item["imageUrl"] for item in payload["results"]]
+    assert all(image_urls)
+    assert len(set(image_urls)) == 6
 
 
 @pytest.mark.django_db
