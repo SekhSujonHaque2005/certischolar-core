@@ -170,3 +170,33 @@ def test_profile_settings_password_staff_invite_inbox_ai_and_match(client):
     assert ag_overview.status_code == 200
     assert ag_overview.json()["agenciesCount"] == 1
     assert ag_overview.json()["publishedCount"] == 1
+
+
+@pytest.mark.django_db
+@override_settings(
+    AUTH_JWT_SECRET=SECRET,
+    AI_SPACE_URL="https://invalid.ai.test",
+    GROQ_API_KEY="bad\nkey",
+    GEMINI_API_KEY="bad\nkey",
+    HF_API_TOKEN="bad\nkey",
+)
+def test_ai_assist_never_raises_500_on_provider_failures(client, monkeypatch):
+    import http.client
+    from urllib import request as urlrequest
+
+    call_command("seed_lpu_pilot", with_accounts=True, password="PilotSeed#2027Strong")
+    student = User.objects.get(email="student.pilot@certischolar.company")
+
+    def boom(*args, **kwargs):
+        raise http.client.RemoteDisconnected("upstream closed")
+
+    monkeypatch.setattr(urlrequest, "urlopen", boom)
+    res = client.post(
+        "/api/v1/ai/assist/",
+        data=json.dumps({"task": "profile_bio", "context": {"name": student.full_name}}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert res.status_code == 200
+    assert res.json()["provider"] == "deterministic-template"
+    assert res.json()["text"]

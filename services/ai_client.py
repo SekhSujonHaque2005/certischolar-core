@@ -37,13 +37,18 @@ DEFAULT_DRAFT_TEMPLATES = {
 
 
 def _headers() -> dict[str, str]:
-    headers = {"Accept": "application/json"}
+    headers = {"Accept": "application/json", "User-Agent": "CertiScholar-Core/1.0"}
     if secret := getattr(settings, "AI_SERVICE_SECRET", ""):
         headers["X-AI-Service-Secret"] = secret
     base = getattr(settings, "AI_SPACE_URL", "")
     if ".hf.space" in base and (hf_token := getattr(settings, "HF_API_TOKEN", "")):
         headers["Authorization"] = f"Bearer {hf_token}"
     return headers
+
+
+def _valid_base_url(raw: str) -> str:
+    url = (raw or "").strip().rstrip("/")
+    return url if url.startswith(("http://", "https://")) else ""
 
 
 def analyze_document_remote(
@@ -55,7 +60,7 @@ def analyze_document_remote(
     declared_profile: dict | None = None,
 ) -> dict | None:
     """Delegate multi-model OCR + Vision verification to certischolar-ai Space when configured."""
-    base = getattr(settings, "AI_SPACE_URL", "")
+    base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if not base:
         return None
     boundary = "----CertiScholarBoundary7f9a2c"
@@ -81,16 +86,16 @@ def analyze_document_remote(
     )
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
-    req = urlrequest.Request(
-        f"{base}/api/ocr-verify",
-        data=body,
-        headers={**_headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
     try:
+        req = urlrequest.Request(
+            f"{base}/api/ocr-verify",
+            data=body,
+            headers={**_headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
         with urlrequest.urlopen(req, timeout=35) as resp:
             return json.loads(resp.read().decode("utf-8"))
-    except (urlerror.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+    except Exception as exc:
         LOGGER.warning("ai_space_ocr_fallback error=%s", type(exc).__name__)
         return None
 
@@ -130,18 +135,18 @@ def local_onboarding_ocr_fallback(data: bytes, mime_type: str) -> dict:
 
 def score_risk(payload: dict) -> dict:
     """Call certischolar-ai /api/risk-score, or fall back to calibrated deterministic scoring."""
-    base = getattr(settings, "AI_SPACE_URL", "")
+    base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
-        req = urlrequest.Request(
-            f"{base}/api/risk-score",
-            data=json.dumps(payload).encode("utf-8"),
-            headers={**_headers(), "Content-Type": "application/json"},
-            method="POST",
-        )
         try:
+            req = urlrequest.Request(
+                f"{base}/api/risk-score",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={**_headers(), "Content-Type": "application/json"},
+                method="POST",
+            )
             with urlrequest.urlopen(req, timeout=15) as resp:
                 return json.loads(resp.read().decode("utf-8"))
-        except (urlerror.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+        except Exception as exc:
             LOGGER.warning("ai_space_risk_fallback error=%s", type(exc).__name__)
 
     score = 8
@@ -174,23 +179,25 @@ def score_risk(payload: dict) -> dict:
 
 
 def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
-    """Draft institutional text via certischolar-ai Space -> HF Router -> deterministic templates."""
+    """Draft institutional text via certischolar-ai Space -> Groq -> Gemini -> HF Router -> deterministic templates."""
     ctx = context or {}
-    base = getattr(settings, "AI_SPACE_URL", "")
+    base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
-        req = urlrequest.Request(
-            f"{base}/api/ai/assist",
-            data=json.dumps({"task": task, "context": ctx}).encode("utf-8"),
-            headers={**_headers(), "Content-Type": "application/json"},
-            method="POST",
-        )
         try:
+            req = urlrequest.Request(
+                f"{base}/api/ai/assist",
+                data=json.dumps({"task": task, "context": ctx}).encode("utf-8"),
+                headers={**_headers(), "Content-Type": "application/json"},
+                method="POST",
+            )
             with urlrequest.urlopen(req, timeout=25) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except (urlerror.URLError, TimeoutError, json.JSONDecodeError, OSError) as exc:
+                parsed = json.loads(resp.read().decode("utf-8"))
+                if isinstance(parsed, dict) and parsed.get("text"):
+                    return parsed
+        except Exception as exc:
             LOGGER.warning("ai_space_assist_fallback error=%s", type(exc).__name__)
 
-    groq_key = getattr(settings, "GROQ_API_KEY", "")
+    groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
     title = str(ctx.get("schemeTitle") or ctx.get("title") or "CertiScholar Program")
     name = str(ctx.get("name") or ctx.get("fullName") or "Participant")
     notes = str(ctx.get("notes") or ctx.get("context") or "")
@@ -200,50 +207,57 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     usr_prompt = f"Task: {task}. Subject: {name}. Program: {title}.{doc_extra} Details: {notes}"
 
     if groq_key:
-        req = urlrequest.Request(
-            "https://api.groq.com/openai/v1/chat/completions",
-            data=json.dumps({
-                "model": "qwen/qwen3.8-27b",
-                "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": usr_prompt}],
-                "max_tokens": 320,
-                "temperature": 0.4,
-            }).encode("utf-8"),
-            headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlrequest.urlopen(req, timeout=25) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-                raw = re.sub(r"<think>.*?</think>", "", parsed["choices"][0]["message"].get("content") or "", flags=re.S)
-                text = raw.strip().replace("\u2014", ": ").replace("\u2013", "-")
-                if text:
-                    return {"text": text, "provider": "groq", "model": "qwen/qwen3.8-27b", "task": task}
-        except (urlerror.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, OSError) as exc:
-            LOGGER.warning("direct_groq_assist_fallback error=%s", type(exc).__name__)
+        for model in ("qwen/qwen3.8-27b", "openai/gpt-oss-20b"):
+            try:
+                req = urlrequest.Request(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    data=json.dumps({
+                        "model": model,
+                        "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": usr_prompt}],
+                        "max_tokens": 320,
+                        "temperature": 0.4,
+                    }).encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {groq_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": "CertiScholar-Core/1.0",
+                    },
+                    method="POST",
+                )
+                with urlrequest.urlopen(req, timeout=25) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                    raw = re.sub(r"<think>.*?</think>", "", content, flags=re.S)
+                    text = raw.strip().replace("\u2014", ": ").replace("\u2013", "-")
+                    if text:
+                        return {"text": text, "provider": "groq", "model": model, "task": task}
+            except Exception as exc:
+                LOGGER.warning("direct_groq_assist_fallback model=%s error=%s", model, type(exc).__name__)
 
-    gemini_key = getattr(settings, "GEMINI_API_KEY", "")
+    gemini_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
     if gemini_key:
-        req = urlrequest.Request(
-            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash-preview:generateContent?key={gemini_key}",
-            data=json.dumps({
-                "systemInstruction": {"parts": [{"text": sys_prompt}]},
-                "contents": [{"role": "user", "parts": [{"text": usr_prompt}]}],
-                "generationConfig": {"maxOutputTokens": 320, "temperature": 0.4},
-            }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urlrequest.urlopen(req, timeout=25) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-                parts = parsed["candidates"][0]["content"]["parts"]
-                text = " ".join(p.get("text", "") for p in parts).strip().replace("\u2014", ": ").replace("\u2013", "-")
-                if text:
-                    return {"text": text, "provider": "gemini", "model": "gemini-3-flash-preview", "task": task}
-        except (urlerror.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, OSError) as exc:
-            LOGGER.warning("direct_gemini_assist_fallback error=%s", type(exc).__name__)
+        for model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+            try:
+                req = urlrequest.Request(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}",
+                    data=json.dumps({
+                        "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                        "contents": [{"role": "user", "parts": [{"text": usr_prompt}]}],
+                        "generationConfig": {"maxOutputTokens": 480, "temperature": 0.4},
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "User-Agent": "CertiScholar-Core/1.0"},
+                    method="POST",
+                )
+                with urlrequest.urlopen(req, timeout=25) as resp:
+                    parsed = json.loads(resp.read().decode("utf-8"))
+                    parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                    text = " ".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip().replace("\u2014", ": ").replace("\u2013", "-")
+                    if text:
+                        return {"text": text, "provider": "gemini", "model": model, "task": task}
+            except Exception as exc:
+                LOGGER.warning("direct_gemini_assist_fallback model=%s error=%s", model, type(exc).__name__)
 
-    token = getattr(settings, "HF_API_TOKEN", "")
+    token = (getattr(settings, "HF_API_TOKEN", "") or "").strip()
     if token:
         body = {
             "model": "Qwen/Qwen2.5-72B-Instruct",
@@ -251,18 +265,24 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
             "max_tokens": 220,
             "temperature": 0.45,
         }
-        req = urlrequest.Request(
-            HF_API_URL,
-            data=json.dumps(body).encode("utf-8"),
-            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-            method="POST",
-        )
         try:
+            req = urlrequest.Request(
+                HF_API_URL,
+                data=json.dumps(body).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {token}",
+                    "Content-Type": "application/json",
+                    "User-Agent": "CertiScholar-Core/1.0",
+                },
+                method="POST",
+            )
             with urlrequest.urlopen(req, timeout=25) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
-                text = parsed["choices"][0]["message"]["content"].strip().replace("\u2014", ": ").replace("\u2013", "-")
-                return {"text": text, "provider": "huggingface-router", "model": body["model"], "task": task}
-        except (urlerror.URLError, TimeoutError, json.JSONDecodeError, KeyError, IndexError, OSError) as exc:
+                content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+                text = content.strip().replace("\u2014", ": ").replace("\u2013", "-")
+                if text:
+                    return {"text": text, "provider": "huggingface-router", "model": body["model"], "task": task}
+        except Exception as exc:
             LOGGER.warning("direct_hf_assist_fallback error=%s", type(exc).__name__)
 
     fallback = DEFAULT_DRAFT_TEMPLATES.get(task, "Draft prepared for institutional review.")
