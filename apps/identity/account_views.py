@@ -427,7 +427,9 @@ def account_onboarding_document(request, user_id):
     if not row.file_bytes:
         raise APIError(404, "No onboarding document uploaded yet.")
     resp = HttpResponse(bytes(row.file_bytes), content_type=row.mime_type or "application/pdf")
-    resp["Content-Disposition"] = f'inline; filename="{row.file_name or "onboarding"}"'
+    safe_name = (row.file_name or "onboarding").replace('"', "").replace("\r", "").replace("\n", "")
+    resp["Content-Disposition"] = f'inline; filename="{safe_name}"'
+    resp["X-Document-Mime"] = row.mime_type or "application/pdf"
     resp["X-Content-Type-Options"] = "nosniff"
     return resp
 

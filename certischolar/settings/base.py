@@ -48,7 +48,7 @@ if _render_host := os.getenv("RENDER_EXTERNAL_HOSTNAME", "").strip():
 CSRF_TRUSTED_ORIGINS = _csv_env("DJANGO_CSRF_TRUSTED_ORIGINS")
 CORS_ALLOWED_ORIGINS = _csv_env("DJANGO_CORS_ALLOWED_ORIGINS")
 CORS_ALLOW_HEADERS = (*default_headers, "if-match", "idempotency-key")
-CORS_EXPOSE_HEADERS = ["ETag", "Idempotency-Replayed", "Location", "X-Request-ID"]
+CORS_EXPOSE_HEADERS = ["ETag", "Idempotency-Replayed", "Location", "X-Request-ID", "Content-Disposition", "X-Document-Mime"]
 
 INSTALLED_APPS = [
     "django.contrib.admin",

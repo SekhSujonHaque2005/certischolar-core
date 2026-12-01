@@ -356,6 +356,7 @@ def document_content(request, document_id):
     event(request, document.application, "document.downloaded", document_id=str(document.id))
     return HttpResponse(data, content_type="application/octet-stream", headers={
         "Content-Disposition": content_disposition_header(True, document.file_name),
+        "X-Document-Mime": document.mime_type,
         "Content-Security-Policy": "default-src 'none'; sandbox",
     })
 
