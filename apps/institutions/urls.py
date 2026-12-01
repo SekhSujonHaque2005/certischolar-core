@@ -2,14 +2,18 @@ from django.urls import path
 
 from apps.documents import escalations, profiles
 from apps.notifications import templates
+from apps.schemes import views as scheme_views
 
-from . import reports, schemes, support, verification_views, views
+from . import reports, schemes, support, users_admin, verification_views, views
 
 urlpatterns = [
     path("institution/", views.institution_settings, name="institution-settings"),
     path("staff/", views.staff, name="institution-staff"),
     path("staff/provision/", verification_views.provision_staff, name="institution-staff-provision"),
     path("staff/<uuid:user_id>/", views.staff_detail, name="institution-staff-detail"),
+    path("users/", users_admin.users_collection, name="institution-users"),
+    path("users/<uuid:user_id>/", users_admin.user_detail, name="institution-user-detail"),
+    path("users/<uuid:user_id>/password/", users_admin.user_password, name="institution-user-password"),
     path("verifications/", verification_views.verifications_list, name="institution-verifications"),
     path("verifications/<uuid:user_id>/", verification_views.verification_detail, name="institution-verification-detail"),
     path("verifications/<uuid:user_id>/decision/", verification_views.verification_decision, name="institution-verification-decision"),

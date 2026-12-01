@@ -185,9 +185,13 @@ def document_history(request, application_id):
     app = accessible_application(request, application_id)
     rows = app.documents.order_by("-uploaded_at", "id")
     current = {}
-    for pk, doc_type in rows.exclude(storage_backend=Document.Storage.LEGACY).values_list("pk", "doc_type"):
-        current.setdefault(doc_type, pk)
+    for pk, doc_type, custom_label in rows.exclude(storage_backend=Document.Storage.LEGACY).values_list("pk", "doc_type", "custom_label"):
+        key = (doc_type, (custom_label or "").strip().lower() if doc_type == DocumentType.OTHER_DOCUMENT else "")
+        current.setdefault(key, pk)
     internals = request.portal_user.role != Role.STUDENT
+    def _is_current(row):
+        key = (row.doc_type, (row.custom_label or "").strip().lower() if row.doc_type == DocumentType.OTHER_DOCUMENT else "")
+        return current.get(key) == row.pk
     return page(request, rows.prefetch_related("extracted_fields"), lambda row: {
-        **row.to_dict(include_internal=internals), "isCurrent": current.get(row.doc_type) == row.pk,
+        **row.to_dict(include_internal=internals), "isCurrent": _is_current(row),
     })

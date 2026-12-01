@@ -28,6 +28,15 @@ class ScholarshipScheme(models.Model):
     quota_seats = models.PositiveIntegerField(default=250)
     tags = models.JSONField(default=list, blank=True)
     description = models.TextField()
+    image_url = models.CharField(max_length=500, blank=True)
+    required_documents = models.JSONField(default=list, blank=True)
+    min_documents_required = models.PositiveIntegerField(null=True, blank=True)
+    selection_stages = models.JSONField(default=list, blank=True)
+    target_audience = models.JSONField(default=list, blank=True)
+    disbursement_schedule = models.CharField(max_length=200, blank=True)
+    is_renewable = models.BooleanField(default=False)
+    contact_email = models.EmailField(blank=True)
+    custom_steps = models.JSONField(default=list, blank=True)
     sponsor_trust = models.ForeignKey(
         "marketplace.DonorTrust",
         null=True,
@@ -67,8 +76,33 @@ class ScholarshipScheme(models.Model):
             "quotaSeats": self.quota_seats,
             "tags": self.tags,
             "description": self.description,
+            "imageUrl": self.image_url or None,
+            "requiredDocuments": self.required_documents if isinstance(self.required_documents, list) else [],
+            "minDocumentsRequired": self.min_documents_required,
+            "selectionStages": self.selection_stages if isinstance(self.selection_stages, list) else [],
+            "targetAudience": self.target_audience if isinstance(self.target_audience, list) else [],
+            "disbursementSchedule": self.disbursement_schedule,
+            "isRenewable": self.is_renewable,
+            "contactEmail": self.contact_email,
+            "customSteps": self.custom_steps if isinstance(self.custom_steps, list) else [],
             "sponsorTrust": self.sponsor_trust.name if self.sponsor_trust_id else None,
         }
+
+
+class SchemeMedia(models.Model):
+    """Persisted public-safe banner image for institutional schemes and partner listings."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    institution = models.ForeignKey("institutions.Institution", null=True, blank=True, on_delete=models.PROTECT)
+    uploaded_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, blank=True, on_delete=models.SET_NULL)
+    file_name = models.CharField(max_length=255)
+    mime_type = models.CharField(max_length=64)
+    content_bytes = models.BinaryField()
+    size_bytes = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
 
     def __str__(self) -> str:
         return f"{self.title} ({self.code})"

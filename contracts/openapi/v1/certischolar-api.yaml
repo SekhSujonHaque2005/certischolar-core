@@ -209,6 +209,230 @@ paths:
           $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
+  /api/v1/schemes/media/:
+    post:
+      operationId: uploadSchemeBanner
+      summary: Upload a PNG, JPEG, or WebP banner image for schemes or partner listings
+      tags:
+      - Catalogue
+      security:
+      - PortalBearer: []
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                file:
+                  type: string
+                  format: binary
+              required:
+              - file
+              additionalProperties: false
+      responses:
+        '201':
+          description: Image uploaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                    format: uuid
+                  imageUrl:
+                    type: string
+                  fileName:
+                    type: string
+                  mimeType:
+                    type: string
+                  fileSize:
+                    type: integer
+                required: [id, imageUrl, fileName, mimeType, fileSize]
+                additionalProperties: true
+        default:
+          $ref: '#/components/responses/Error'
+  "/api/v1/schemes/media/{media_id}/":
+    get:
+      operationId: getSchemeBannerMedia
+      summary: Fetch an uploaded scheme or partner banner image
+      tags:
+      - Catalogue
+      security: []
+      parameters:
+      - name: media_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Binary image stream
+        '404':
+          $ref: '#/components/responses/Error'
+  /api/v1/admin/users/:
+    get:
+      operationId: listManagedUsers
+      summary: List institutional users across all roles with role summary counts
+      tags: ["Institution"]
+      security:
+      - PortalBearer: []
+      parameters:
+      - $ref: "#/components/parameters/Limit"
+      - $ref: "#/components/parameters/Offset"
+      - name: role
+        in: query
+        schema:
+          type: string
+      - name: status
+        in: query
+        schema:
+          type: string
+      - name: search
+        in: query
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Successful response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUserPage"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: createManagedUser
+      summary: Provision a user of any role with optional initial password and profile attributes
+      tags: ["Institution"]
+      security:
+      - PortalBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '201':
+          description: User created
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        default:
+          $ref: "#/components/responses/Error"
+  "/api/v1/admin/users/{user_id}/":
+    get:
+      operationId: getManagedUser
+      summary: Read full user record and verification state
+      tags: ["Institution"]
+      security:
+      - PortalBearer: []
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Successful response
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        default:
+          $ref: "#/components/responses/Error"
+    patch:
+      operationId: updateManagedUser
+      summary: Update user details, role, active state, profile fields, or verification override
+      tags: ["Institution"]
+      security:
+      - PortalBearer: []
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: User updated
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        default:
+          $ref: "#/components/responses/Error"
+  "/api/v1/admin/users/{user_id}/password/":
+    post:
+      operationId: resetManagedUserPassword
+      summary: Set or rotate any user's password and optionally revoke existing sessions
+      tags: ["Institution"]
+      security:
+      - PortalBearer: []
+      parameters:
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                new_password:
+                  type: string
+                revoke_sessions:
+                  type: boolean
+                reason:
+                  type: string
+              required: [new_password]
+              additionalProperties: false
+      responses:
+        '200':
+          description: Password updated
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ManagedUser"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/marketplace/trusts/:
     get:
       operationId: listVerifiedTrusts
@@ -409,6 +633,9 @@ paths:
                 submit:
                   type: boolean
                   default: false
+                custom_responses:
+                  type: object
+                  additionalProperties: true
               required:
               - scheme_code
               additionalProperties: false
@@ -537,6 +764,9 @@ paths:
                   - type: string
                   - type: 'null'
                   description: Non-negative whole rupee amount, or null.
+                custom_responses:
+                  type: object
+                  additionalProperties: true
               additionalProperties: false
       responses:
         '200':
@@ -866,6 +1096,11 @@ paths:
                   - CASTE_CERTIFICATE
                   - RESIDENCE_PROOF
                   - DISABILITY_CERTIFICATE
+                  - ADMISSION_LETTER
+                  - BONAFIDE_CERTIFICATE
+                  - BANK_PASSBOOK
+                  - RECOMMENDATION_LETTER
+                  - OTHER_DOCUMENT
                 document_type:
                   type: string
                   enum:
@@ -875,6 +1110,14 @@ paths:
                   - CASTE_CERTIFICATE
                   - RESIDENCE_PROOF
                   - DISABILITY_CERTIFICATE
+                  - ADMISSION_LETTER
+                  - BONAFIDE_CERTIFICATE
+                  - BANK_PASSBOOK
+                  - RECOMMENDATION_LETTER
+                  - OTHER_DOCUMENT
+                custom_label:
+                  type: string
+                  maxLength: 120
                 file:
                   type: string
                   format: binary
@@ -9313,9 +9556,40 @@ components:
           type: "string"
           format: "date"
         minimum_percentage:
-          type: ["string","integer","null"]
+          type: ["string","integer","number","null"]
         maximum_income:
           type: ["string","integer","null"]
+        image_url:
+          type: ["string","null"]
+          maxLength: 500
+        tags:
+          type: "array"
+          items:
+            type: "string"
+        quota_seats:
+          type: ["integer","null"]
+          minimum: 1
+          maximum: 100000
+        is_renewable:
+          type: "boolean"
+        required_documents:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
+        selection_stages:
+          type: "array"
+          items:
+            type: "string"
+        target_audience:
+          type: "array"
+          items:
+            type: "string"
+        custom_steps:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
       required: ["title","category","education_level","location","description","benefit","application_url","authority_reference","deadline"]
       additionalProperties: false
     PublicOpportunity:
@@ -9330,6 +9604,10 @@ components:
         version:
           type: "integer"
           minimum: 0
+        sourceType:
+          type: "string"
+        trustLabel:
+          type: "string"
         publisher:
           type: "string"
         title:
@@ -9350,11 +9628,41 @@ components:
         deadline:
           type: "string"
           format: "date"
+        isOpen:
+          type: "boolean"
         minimumPercentage:
           type: ["string","null"]
         maximumIncome:
           type: ["integer","null"]
           minimum: 0
+        imageUrl:
+          type: ["string","null"]
+        tags:
+          type: "array"
+          items:
+            type: "string"
+        quotaSeats:
+          type: ["integer","null"]
+        isRenewable:
+          type: "boolean"
+        requiredDocuments:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
+        selectionStages:
+          type: "array"
+          items:
+            type: "string"
+        targetAudience:
+          type: "array"
+          items:
+            type: "string"
+        customSteps:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
       required: ["id","versionId","version","publisher","title","category","educationLevel","location","description","benefit","applicationUrl","deadline","minimumPercentage","maximumIncome"]
       additionalProperties: false
     OpportunityPage:
@@ -9384,6 +9692,10 @@ components:
         version:
           type: "integer"
           minimum: 0
+        sourceType:
+          type: "string"
+        trustLabel:
+          type: "string"
         publisher:
           type: "string"
         title:
@@ -9404,11 +9716,41 @@ components:
         deadline:
           type: "string"
           format: "date"
+        isOpen:
+          type: "boolean"
         minimumPercentage:
           type: ["string","null"]
         maximumIncome:
           type: ["integer","null"]
           minimum: 0
+        imageUrl:
+          type: ["string","null"]
+        tags:
+          type: "array"
+          items:
+            type: "string"
+        quotaSeats:
+          type: ["integer","null"]
+        isRenewable:
+          type: "boolean"
+        requiredDocuments:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
+        selectionStages:
+          type: "array"
+          items:
+            type: "string"
+        targetAudience:
+          type: "array"
+          items:
+            type: "string"
+        customSteps:
+          type: "array"
+          items:
+            type: "object"
+            additionalProperties: true
         status:
           enum: ["DRAFT","SUBMITTED","NEEDS_CHANGES","APPROVED","PUBLISHED","SUSPENDED","SUPERSEDED","REJECTED","WITHDRAWN"]
         authorityReference:
@@ -10265,6 +10607,43 @@ components:
             type: "string"
             minLength: 1
             maxLength: 40
+        disbursement_schedule:
+          type: "string"
+          maxLength: 120
+        is_renewable:
+          type: "boolean"
+        image_url:
+          type: ["string", "null"]
+          maxLength: 500
+        required_documents:
+          type: "array"
+          maxItems: 12
+          items:
+            type: "object"
+            additionalProperties: true
+        min_documents_required:
+          type: "integer"
+          minimum: 0
+          maximum: 12
+        selection_stages:
+          type: "array"
+          maxItems: 10
+          items:
+            type: "string"
+        target_audience:
+          type: "array"
+          maxItems: 10
+          items:
+            type: "string"
+        contact_email:
+          type: "string"
+          maxLength: 254
+        custom_steps:
+          type: "array"
+          maxItems: 6
+          items:
+            type: "object"
+            additionalProperties: true
       required: ["title","publisher","category","education_level","location","benefit_summary","description","academic_cycle","quota_seats","deadline","is_active"]
       additionalProperties: false
     SchemeChangePercentage:
@@ -11114,6 +11493,13 @@ components:
           - CASTE_CERTIFICATE
           - RESIDENCE_PROOF
           - DISABILITY_CERTIFICATE
+          - ADMISSION_LETTER
+          - BONAFIDE_CERTIFICATE
+          - BANK_PASSBOOK
+          - RECOMMENDATION_LETTER
+          - OTHER_DOCUMENT
+        customLabel:
+          type: [string, 'null']
         fileName:
           type: string
         fileSize:
@@ -11434,6 +11820,54 @@ components:
       - createdAt
       - readAt
       additionalProperties: false
+    ManagedUser:
+      type: object
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+        fullName:
+          type: string
+        regId:
+          type: string
+        role:
+          type: string
+        tenantId:
+          type: string
+        active:
+          type: boolean
+        emailVerified:
+          type: boolean
+        isStaff:
+          type: boolean
+        onboardingStatus:
+          type: string
+        kycStatus:
+          type: string
+        isVerified:
+          type: boolean
+      required: [id, email, fullName, role, active]
+      additionalProperties: true
+    ManagedUserPage:
+      type: object
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/ManagedUser"
+        count:
+          type: integer
+          minimum: 0
+        nextOffset:
+          type: ["integer", "null"]
+          minimum: 0
+        summary:
+          type: object
+          additionalProperties: true
+      required: [results, count, nextOffset]
+      additionalProperties: true
   responses:
     DocumentSourceCheck:
       description: Source-check record and consent state.

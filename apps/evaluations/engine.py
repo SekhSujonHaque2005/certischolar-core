@@ -14,7 +14,9 @@ EVALUATOR_VERSION = "rules-v1"
 def _reviewed_fields(application):
     latest = {}
     for document in application.documents.exclude(storage_backend=Document.Storage.LEGACY):
-        latest.setdefault(document.doc_type, document.id)
+        custom_key = (document.custom_label or "").strip().lower() if document.doc_type == DocumentType.OTHER_DOCUMENT else ""
+        latest.setdefault((document.doc_type, custom_key), document.id)
+    doc_types_present = {dtype for (dtype, _) in latest}
     values, sources = {}, []
     fields = ExtractedField.objects.filter(
         document_id__in=latest.values(), is_corrected=True,
@@ -29,7 +31,7 @@ def _reviewed_fields(application):
             "documentId": str(field.document_id), "checksum": field.document.sha256_checksum,
             "reviewedAt": field.updated_at.isoformat(),
         })
-    return latest, values, sources
+    return doc_types_present, values, sources
 
 
 def _decimal(raw, maximum):

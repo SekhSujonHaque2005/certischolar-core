@@ -30,6 +30,9 @@ DEFAULT_DRAFT_TEMPLATES = {
     "reupload_note": "Please upload a complete, legible color scan showing the full header, seal, and registration number.",
     "committee_rationale": "Evaluated against rubric score, policy quota seats, and calibrated risk screening.",
     "onboarding_verify_note": "Identity and authority documentation inspected against OCR extraction.",
+    "document_requirement_reason": "Required to verify applicant eligibility, authentic records, and compliance under institutional scholarship guidelines.",
+    "scheme_audience": "Enrolled students meeting published academic merit, attendance, and financial need thresholds.",
+    "custom_step_prompt": "Provide accurate supporting details matching your official academic and institutional records.",
 }
 
 
@@ -191,8 +194,10 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     title = str(ctx.get("schemeTitle") or ctx.get("title") or "CertiScholar Program")
     name = str(ctx.get("name") or ctx.get("fullName") or "Participant")
     notes = str(ctx.get("notes") or ctx.get("context") or "")
+    doc_label = str(ctx.get("documentLabel") or ctx.get("docLabel") or "")
+    doc_extra = f" Document: {doc_label}." if doc_label else ""
     sys_prompt = "Write formal, clear scholarship portal copy. Never use emojis, em-dashes, or <think> tags."
-    usr_prompt = f"Task: {task}. Subject: {name}. Program: {title}. Details: {notes}"
+    usr_prompt = f"Task: {task}. Subject: {name}. Program: {title}.{doc_extra} Details: {notes}"
 
     if groq_key:
         req = urlrequest.Request(

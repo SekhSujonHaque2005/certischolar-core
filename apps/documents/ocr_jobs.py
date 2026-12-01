@@ -38,6 +38,21 @@ DOCUMENT_FIELDS = {
     DocumentType.INCOME_CERTIFICATE: {
         "annual_income": r"\bannual (?:family )?income\s*[:=]?\s*(?:INR|Rs\.?|₹)?\s*(\d[\d,]{0,12})(?![\d,.])",
     },
+    DocumentType.ADMISSION_LETTER: {
+        "roll_number": r"\b(?:reg(?:istration)?|roll|application)\s*(?:id|no|number)\s*[:=#]?\s*([A-Z0-9/-]{4,24})",
+    },
+    DocumentType.BONAFIDE_CERTIFICATE: {
+        "roll_number": r"\b(?:reg(?:istration)?|roll)\s*(?:id|no|number)\s*[:=#]?\s*([A-Z0-9/-]{4,24})",
+    },
+    DocumentType.BANK_PASSBOOK: {
+        "ifsc_code": r"\bIFSC\s*[:=#]?\s*([A-Z]{4}0[A-Z0-9]{6})\b",
+    },
+    DocumentType.RECOMMENDATION_LETTER: {
+        "reference_number": r"\b(?:ref(?:erence)?)\s*(?:no|id|#)?\s*[:=#]?\s*([A-Z0-9/-]{4,24})",
+    },
+    DocumentType.OTHER_DOCUMENT: {
+        "reference_number": r"\b(?:ref(?:erence)?|cert(?:ificate)?)\s*(?:no|id|#)?\s*[:=#]?\s*([A-Z0-9/-]{4,24})",
+    },
 }
 CLASSIFICATION_MARKERS = {
     DocumentType.MARKSHEET_10TH: r"\b(?:class\s+(?:x|10)(?![i\d])|secondary school examination)\b",
@@ -46,10 +61,16 @@ CLASSIFICATION_MARKERS = {
     DocumentType.CASTE_CERTIFICATE: r"\b(?:caste certificate|category certificate)\b",
     DocumentType.RESIDENCE_PROOF: r"\b(?:residence certificate|domicile certificate)\b",
     DocumentType.DISABILITY_CERTIFICATE: r"\bdisability certificate\b",
+    DocumentType.ADMISSION_LETTER: r"\b(?:admission letter|provisional admission|offer of admission)\b",
+    DocumentType.BONAFIDE_CERTIFICATE: r"\b(?:bonafide student|bonafide certificate|bona fide)\b",
+    DocumentType.BANK_PASSBOOK: r"\b(?:passbook|ifsc|account holder|bank statement)\b",
+    DocumentType.RECOMMENDATION_LETTER: r"\b(?:letter of recommendation|recommendation letter|to whom it may concern)\b",
 }
 
 
 def classify_pages(pages, declared_type):
+    if declared_type == DocumentType.OTHER_DOCUMENT:
+        return {"status": "UNCLASSIFIED", "candidates": [], "classifier": "document-markers-v1"}
     text = "\n".join(page["text"] for page in pages)
     candidates = []
     # A senior secondary title includes the shorter secondary phrase.
@@ -95,6 +116,13 @@ def extract(document):
         from services.ai_client import analyze_document_remote
 
         applicant = document.application.applicant
+        scheme_docs = document.application.scheme.required_documents if isinstance(document.application.scheme.required_documents, list) else []
+        req_match = next(
+            (d for d in scheme_docs if d.get("docType") == document.doc_type and (
+                not document.custom_label or (d.get("label") or "").strip().lower() == document.custom_label.strip().lower()
+            )),
+            None,
+        )
         declared = {
             "fullName": applicant.full_name,
             "regId": applicant.reg_id or "",
@@ -102,6 +130,8 @@ def extract(document):
             if document.application.declared_percentage is not None
             else None,
             "annualIncome": document.application.declared_annual_income,
+            "customLabel": document.custom_label or (req_match.get("label") if req_match else ""),
+            "requirementReason": (req_match.get("reason") if req_match else ""),
         }
         remote = analyze_document_remote(
             data,
@@ -214,7 +244,7 @@ def finish(job, *, result=None, failure=""):
     if current is None:
         return
     now = timezone.now()
-    latest = latest_document(application, document.doc_type)
+    latest = latest_document(application, document.doc_type, document.custom_label)
     current.lease = current.lease_expires_at = None
     active = application.status in REVIEW_STATES | {ApplicationStatus.DRAFT}
     if not active or latest is None or latest.pk != document.pk:

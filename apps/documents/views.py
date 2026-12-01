@@ -17,6 +17,7 @@ from apps.identity.authentication import require_roles
 from apps.identity.models import OnboardingVerification, Role, User
 from apps.institutions.operations import tenant_schemes
 from apps.schemes.models import ScholarshipScheme
+from apps.schemes.validators import validate_custom_responses
 from certischolar.api import APIError, json_object, page, text_value, uuid_value
 
 from .models import (
@@ -43,7 +44,42 @@ MANUAL_FIELDS = {
     DocumentType.CASTE_CERTIFICATE: {"category_code"},
     DocumentType.RESIDENCE_PROOF: {"document_reference"},
     DocumentType.DISABILITY_CERTIFICATE: {"document_reference"},
+    DocumentType.ADMISSION_LETTER: {"institution_name", "roll_number"},
+    DocumentType.BONAFIDE_CERTIFICATE: {"institution_name", "roll_number"},
+    DocumentType.BANK_PASSBOOK: {"bank_name", "ifsc_code"},
+    DocumentType.RECOMMENDATION_LETTER: {"recommender_name"},
+    DocumentType.OTHER_DOCUMENT: {"document_reference", "notes"},
 }
+
+
+def _check_required_documents(app):
+    req_docs = app.scheme.required_documents if isinstance(app.scheme.required_documents, list) else []
+    min_count = app.scheme.min_documents_required
+    if not req_docs and not min_count:
+        return
+    uploaded = list(
+        app.documents.exclude(storage_backend=Document.Storage.LEGACY).values("doc_type", "custom_label")
+    )
+    missing = []
+    for item in req_docs:
+        if not item.get("required"):
+            continue
+        dtype = item.get("docType")
+        lbl = (item.get("label") or "").strip().lower()
+        matched = any(
+            doc["doc_type"] == dtype and (
+                dtype != DocumentType.OTHER_DOCUMENT
+                or not lbl
+                or (doc["custom_label"] or "").strip().lower() == lbl
+            )
+            for doc in uploaded
+        )
+        if not matched:
+            missing.append(item.get("label") or dtype)
+    if missing:
+        raise APIError(400, f"Upload required documents before submitting: {', '.join(missing)}.")
+    if min_count and len(uploaded) < min_count:
+        raise APIError(400, f"Upload at least {min_count} supporting documents before submitting ({len(uploaded)} uploaded).")
 
 
 def filtered_applications(request, rows):
@@ -64,13 +100,17 @@ def applications_collection(request):
     if user.role != Role.STUDENT:
         raise APIError(403, "Only students can create applications.")
 
-    data = json_object(request, allowed=APPLICATION_FIELDS | {"scheme_code", "submit"})
+    data = json_object(request, allowed=APPLICATION_FIELDS | {"scheme_code", "submit", "custom_responses"})
     code = text_value(data, "scheme_code", 64, required=True)
     values = declared_values(data)
     submit = data.get("submit", False)
     if type(submit) is not bool:
         raise APIError(400, "submit must be a boolean.")
     scheme = get_object_or_404(ScholarshipScheme.objects.filter(tenant_schemes(user.tenant_id)), code=code)
+    if "custom_responses" in data:
+        values["custom_responses"] = validate_custom_responses(
+            scheme.custom_steps, data.get("custom_responses"), require_fields=False,
+        )
     with transaction.atomic():
         record = command(request, "create-application", data)
         if record and record.resource_id:
@@ -113,6 +153,8 @@ def submit_locked(request, app):
             )
     app.scheme = ScholarshipScheme.objects.select_for_update().get(pk=app.scheme_id)
     require_open_scheme(app.scheme)
+    validate_custom_responses(app.scheme.custom_steps, app.custom_responses, require_fields=True)
+    _check_required_documents(app)
     app.policy_snapshot = capture_policy(app.scheme, app.applicant.tenant_id)
     if settings.REQUIRE_APPROVED_SCHEME_POLICY and "governed_policy" not in app.policy_snapshot:
         raise APIError(409, "An approved institutional policy is required for new submissions.")
@@ -133,12 +175,16 @@ def application_detail(request, application_id):
     if request.method == "PATCH":
         if request.portal_user.role != Role.STUDENT:
             raise APIError(403, "Only the student can edit a draft.")
-        data = declared_values(json_object(request, allowed=APPLICATION_FIELDS))
+        raw = json_object(request, allowed=APPLICATION_FIELDS | {"custom_responses"})
+        data = declared_values(raw)
         with transaction.atomic():
             app = accessible_application(request, application_id, lock=True)
             enforce_version(request, app, required=True)
             if app.status != ApplicationStatus.DRAFT:
                 raise APIError(409, "Only drafts can be edited.")
+            if "custom_responses" in raw:
+                merged = {**(app.custom_responses if isinstance(app.custom_responses, dict) else {}), **(raw.get("custom_responses") or {})}
+                data["custom_responses"] = validate_custom_responses(app.scheme.custom_steps, merged, require_fields=False)
             if data:
                 for field, value in data.items():
                     setattr(app, field, value)
@@ -260,6 +306,7 @@ def upload_document(request):
         raise APIError(415, "Content-Type must be multipart/form-data.")
     application_id = uuid_value(request.POST.get("application_id"), "application_id")
     doc_type = text_value(request.POST, "doc_type", 32) or text_value(request.POST, "document_type", 32)
+    custom_label = text_value(request.POST, "custom_label", 120)
     uploaded = request.FILES.get("file")
     if doc_type not in DocumentType.values or not uploaded:
         raise APIError(400, "A supported doc_type and file are required.")
@@ -269,18 +316,20 @@ def upload_document(request):
 
     with transaction.atomic():
         app = accessible_application(request, application_id, lock=True)
-        record = command(request, "upload-document", {"application": str(application_id), "type": doc_type, "sha256": checksum})
+        record = command(request, "upload-document", {
+            "application": str(application_id), "type": doc_type, "custom_label": custom_label, "sha256": checksum,
+        })
         if record and record.resource_id:
             document = get_object_or_404(app.documents.exclude(storage_backend=Document.Storage.LEGACY), pk=record.resource_id)
             return uploaded_response(request, app, document, replayed=True)
-        document, replayed = intake_document(request, app, doc_type, safe_name, data, mime_type, checksum)
+        document, replayed = intake_document(request, app, doc_type, safe_name, data, mime_type, checksum, custom_label=custom_label)
         complete_command(record, document.id)
     return uploaded_response(request, app, document, replayed=replayed)
 
 
-def intake_document(request, app, doc_type, safe_name, data, mime_type, checksum):
+def intake_document(request, app, doc_type, safe_name, data, mime_type, checksum, *, custom_label: str = ""):
     # All upload entry points hold the application lock before intake.
-    latest = latest_document(app, doc_type)
+    latest = latest_document(app, doc_type, custom_label=custom_label)
     if latest and latest.sha256_checksum == checksum:
         return latest, True
     enforce_version(request, app)
@@ -290,7 +339,7 @@ def intake_document(request, app, doc_type, safe_name, data, mime_type, checksum
         raise APIError(409, "This application has reached its document version limit.")
     scan_upload(data)
     document = Document(
-        application=app, doc_type=doc_type, file_name=safe_name, file_size=len(data), mime_type=mime_type,
+        application=app, doc_type=doc_type, custom_label=custom_label, file_name=safe_name, file_size=len(data), mime_type=mime_type,
         storage_key=f"documents/{app.id}/{doc_type}/{checksum}", sha256_checksum=checksum,
         status=Document.DocStatus.UPLOADED,
     )

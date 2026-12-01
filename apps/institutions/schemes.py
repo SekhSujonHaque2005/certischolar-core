@@ -13,6 +13,10 @@ from apps.documents.workflow import command, complete_command
 from apps.identity.authentication import require_roles
 from apps.identity.models import Role
 from apps.schemes.models import ScholarshipScheme
+from apps.schemes.validators import (
+    normalize_custom_steps, normalize_required_documents, normalize_string_list,
+    validate_optional_email, validate_scheme_image_url,
+)
 from certischolar.api import APIError, json_object, page, text_value
 
 from .models import AcademicCycle, SchemeChange
@@ -24,10 +28,17 @@ TEXT_FIELDS = {
     "benefit_summary": 160, "description": 5000,
 }
 DEFINITION_FIELDS = {*TEXT_FIELDS, "academic_cycle", "quota_seats", "deadline", "is_active"}
-OPTIONAL_TEXT_FIELDS = {"publisher_type": 80, "trust_label": 120}
+OPTIONAL_TEXT_FIELDS = {"publisher_type": 80, "trust_label": 120, "disbursement_schedule": 200}
 PERCENTAGE_FIELDS = ("benefit_percentage", "min_percentage")
-CERTIFICATE_FIELDS = ("requires_income_cert", "requires_category_cert")
-OPTIONAL_FIELDS = {*OPTIONAL_TEXT_FIELDS, *PERCENTAGE_FIELDS, *CERTIFICATE_FIELDS, "max_annual_income", "tags"}
+CERTIFICATE_FIELDS = ("requires_income_cert", "requires_category_cert", "is_renewable")
+JSON_LIST_FIELDS = {
+    "image_url", "required_documents", "min_documents_required",
+    "selection_stages", "target_audience", "contact_email", "custom_steps",
+}
+OPTIONAL_FIELDS = {
+    *OPTIONAL_TEXT_FIELDS, *PERCENTAGE_FIELDS, *CERTIFICATE_FIELDS,
+    *JSON_LIST_FIELDS, "max_annual_income", "tags",
+}
 APPROVAL = "institutions.approve_scheme_changes"
 
 
@@ -56,7 +67,7 @@ def normalized_definition(data, tenant):
         raise APIError(400, "Specify between 1 and 100000 seats and a boolean is_active.")
     for key, bound in OPTIONAL_TEXT_FIELDS.items():
         if key in data:
-            values[key] = text_value(data, key, bound, required=True)
+            values[key] = text_value(data, key, bound, required=key != "disbursement_schedule")
     for key in PERCENTAGE_FIELDS:
         if key in data:
             values[key] = normalized_percentage(data[key], key)
@@ -75,6 +86,29 @@ def normalized_definition(data, tenant):
         if not isinstance(tags, list) or len(tags) > 16:
             raise APIError(400, "Enter at most 16 tags.")
         values["tags"] = list(dict.fromkeys(text_value({"tag": tag}, "tag", 40, required=True) for tag in tags))
+    if "image_url" in data:
+        values["image_url"] = validate_scheme_image_url(data["image_url"])
+    if "contact_email" in data:
+        values["contact_email"] = validate_optional_email(data["contact_email"])
+    if "selection_stages" in data:
+        values["selection_stages"] = normalize_string_list(data["selection_stages"], field="selection_stages", max_items=10, item_limit=140)
+    if "target_audience" in data:
+        values["target_audience"] = normalize_string_list(data["target_audience"], field="target_audience", max_items=10, item_limit=140)
+    if "required_documents" in data:
+        docs = normalize_required_documents(data["required_documents"])
+        values["required_documents"] = docs
+        # Keep boolean flags synchronized with structured required documents cleanly.
+        if any(d["docType"] == "INCOME_CERTIFICATE" and d["required"] for d in docs):
+            values["requires_income_cert"] = True
+        if any(d["docType"] == "CASTE_CERTIFICATE" and d["required"] for d in docs):
+            values["requires_category_cert"] = True
+    if "min_documents_required" in data:
+        min_docs = data["min_documents_required"]
+        if min_docs is not None and (type(min_docs) is not int or not 0 <= min_docs <= 20):
+            raise APIError(400, "min_documents_required must be an integer between 0 and 20.")
+        values["min_documents_required"] = min_docs
+    if "custom_steps" in data:
+        values["custom_steps"] = normalize_custom_steps(data["custom_steps"])
     return {**values, "academic_cycle": cycle.code, "deadline": deadline.isoformat(), "quota_seats": seats,
             "is_active": data["is_active"]}
 

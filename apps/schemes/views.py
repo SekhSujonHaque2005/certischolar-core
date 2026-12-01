@@ -2,18 +2,22 @@ from decimal import Decimal, InvalidOperation
 
 from django.conf import settings
 from django.db.models import Q
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_http_methods
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
+from apps.identity.account_views import _sniff_image_mime
 from apps.identity.authentication import require_roles, resolve_portal_user
-from apps.identity.models import Role, UserProfile
+from apps.identity.models import OnboardingVerification, Role, UserProfile
 from certischolar.api import APIError, page, text_value
 
 from .demo import demonstration_schemes
-from .models import ScholarshipScheme, SchemeShortlist
+from .models import ScholarshipScheme, SchemeMedia, SchemeShortlist
+from .validators import safe_banner_filename
+
+MAX_SCHEME_MEDIA_BYTES = 3 * 1024 * 1024
 
 
 @require_GET
@@ -158,3 +162,59 @@ def shortlist_item(request, code: str):
         return JsonResponse({"shortlisted": False, "code": scheme.code})
     SchemeShortlist.objects.get_or_create(user=request.portal_user, scheme=scheme)
     return JsonResponse({"shortlisted": True, "code": scheme.code}, status=201)
+
+
+@csrf_exempt
+@require_POST
+@require_roles(Role.ADMIN, Role.AGENCY)
+def upload_scheme_media(request):
+    """Upload PNG/JPEG/WebP banner image safely for institutional schemes or partner listings."""
+    user = request.portal_user
+    if user.role == Role.AGENCY and getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
+        ob = OnboardingVerification.objects.filter(user=user).first()
+        if ob is not None and not ob.is_verified:
+            raise APIError(
+                403,
+                "Complete onboarding identity & CSR verification before uploading listing banners.",
+                code="onboarding_verification_required",
+            )
+    if request.content_type != "multipart/form-data":
+        raise APIError(415, "Content-Type must be multipart/form-data.")
+    uploaded = request.FILES.get("file")
+    if not uploaded:
+        raise APIError(400, "Upload an image file under the 'file' form field.")
+    if uploaded.size <= 0 or uploaded.size > MAX_SCHEME_MEDIA_BYTES:
+        raise APIError(400, "Banner image must be between 1 byte and 3 MiB.")
+    raw = uploaded.read(MAX_SCHEME_MEDIA_BYTES + 1)
+    if len(raw) > MAX_SCHEME_MEDIA_BYTES:
+        raise APIError(400, "Banner image exceeds 3 MiB.")
+    mime = _sniff_image_mime(raw)
+    if not mime:
+        raise APIError(400, "Banner image must be PNG, JPEG, or WebP.")
+    media = SchemeMedia.objects.create(
+        institution_id=user.tenant_id,
+        uploaded_by=user,
+        file_name=safe_banner_filename(uploaded.name),
+        mime_type=mime,
+        content_bytes=raw,
+        size_bytes=len(raw),
+    )
+    return JsonResponse(
+        {
+            "id": str(media.pk),
+            "imageUrl": f"/api/v1/schemes/media/{media.pk}/",
+            "fileName": media.file_name,
+            "mimeType": media.mime_type,
+            "fileSize": media.size_bytes,
+        },
+        status=201,
+    )
+
+
+@require_GET
+def scheme_media_detail(request, media_id):
+    row = get_object_or_404(SchemeMedia, pk=media_id)
+    resp = HttpResponse(bytes(row.content_bytes), content_type=row.mime_type or "image/png")
+    resp["Cache-Control"] = "public, max-age=86400"
+    resp["X-Content-Type-Options"] = "nosniff"
+    return resp

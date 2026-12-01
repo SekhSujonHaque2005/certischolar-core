@@ -14,6 +14,9 @@ from apps.documents.workflow import command, complete_command, declared_values
 from apps.identity.authentication import require_roles
 from apps.identity.models import OnboardingVerification, Role
 from apps.institutions.operations import audit, date_value, institution, require_permission, require_revision, resource
+from apps.schemes.validators import (
+    normalize_custom_steps, normalize_required_documents, normalize_string_list, validate_scheme_image_url,
+)
 from apps.schemes.views import public_schemes
 from certischolar.api import APIError, json_object, page, text_value
 
@@ -25,7 +28,11 @@ TEXT_FIELDS = {
     "title": 200, "category": 64, "education_level": 80, "location": 120, "description": 3000,
     "benefit": 200, "application_url": 500, "authority_reference": 200,
 }
-INPUT_FIELDS = {*TEXT_FIELDS, "deadline", "minimum_percentage", "maximum_income"}
+EXTRA_FIELDS = {
+    "image_url", "tags", "quota_seats", "is_renewable",
+    "required_documents", "selection_stages", "target_audience", "custom_steps",
+}
+INPUT_FIELDS = {*TEXT_FIELDS, "deadline", "minimum_percentage", "maximum_income", *EXTRA_FIELDS}
 STATUS = OpportunityVersion.Status
 
 
@@ -55,20 +62,53 @@ def listing_values(agency, data):
         "declared_percentage": data.get("minimum_percentage"),
         "declared_annual_income": data.get("maximum_income"),
     })
+    extra = {}
+    if "image_url" in data:
+        extra["image_url"] = validate_scheme_image_url(data["image_url"])
+    if "tags" in data:
+        extra["tags"] = normalize_string_list(data["tags"], field="tags", max_items=16, item_limit=40)
+    if "quota_seats" in data:
+        seats = data["quota_seats"]
+        if seats is not None and (type(seats) is not int or not 1 <= seats <= 100_000):
+            raise APIError(400, "quota_seats must be an integer between 1 and 100000.")
+        extra["quota_seats"] = seats
+    if "is_renewable" in data:
+        if type(data["is_renewable"]) is not bool:
+            raise APIError(400, "is_renewable must be a boolean.")
+        extra["is_renewable"] = data["is_renewable"]
+    if "required_documents" in data:
+        extra["required_documents"] = normalize_required_documents(data["required_documents"])
+    if "selection_stages" in data:
+        extra["selection_stages"] = normalize_string_list(data["selection_stages"], field="selection_stages", max_items=10, item_limit=140)
+    if "target_audience" in data:
+        extra["target_audience"] = normalize_string_list(data["target_audience"], field="target_audience", max_items=10, item_limit=140)
+    if "custom_steps" in data:
+        extra["custom_steps"] = normalize_custom_steps(data["custom_steps"])
     return {
         **values, "deadline": deadline, "minimum_percentage": thresholds["declared_percentage"],
-        "maximum_income": thresholds["declared_annual_income"],
+        "maximum_income": thresholds["declared_annual_income"], **extra,
     }
 
 
 def public_data(row):
     return {
         "id": str(row.opportunity_id), "versionId": str(row.pk), "version": row.version,
+        "sourceType": "AGENCY",
+        "trustLabel": "Verified Partner Listing",
         "publisher": row.opportunity.agency.name, "title": row.title, "category": row.category,
         "educationLevel": row.education_level, "location": row.location, "description": row.description,
         "benefit": row.benefit, "applicationUrl": row.application_url, "deadline": row.deadline.isoformat(),
+        "isOpen": row.status == STATUS.PUBLISHED and row.deadline >= timezone.localdate(),
         "minimumPercentage": str(row.minimum_percentage) if row.minimum_percentage is not None else None,
         "maximumIncome": row.maximum_income,
+        "imageUrl": row.image_url or None,
+        "tags": row.tags if isinstance(row.tags, list) else [],
+        "quotaSeats": row.quota_seats,
+        "isRenewable": row.is_renewable,
+        "requiredDocuments": row.required_documents if isinstance(row.required_documents, list) else [],
+        "selectionStages": row.selection_stages if isinstance(row.selection_stages, list) else [],
+        "targetAudience": row.target_audience if isinstance(row.target_audience, list) else [],
+        "customSteps": row.custom_steps if isinstance(row.custom_steps, list) else [],
     }
 
 

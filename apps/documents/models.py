@@ -30,6 +30,11 @@ class DocumentType(models.TextChoices):
     CASTE_CERTIFICATE = "CASTE_CERTIFICATE", "Caste Certificate"
     RESIDENCE_PROOF = "RESIDENCE_PROOF", "Residence Proof"
     DISABILITY_CERTIFICATE = "DISABILITY_CERTIFICATE", "Disability Certificate"
+    ADMISSION_LETTER = "ADMISSION_LETTER", "Admission Letter"
+    BONAFIDE_CERTIFICATE = "BONAFIDE_CERTIFICATE", "Bonafide Certificate"
+    BANK_PASSBOOK = "BANK_PASSBOOK", "Bank Passbook"
+    RECOMMENDATION_LETTER = "RECOMMENDATION_LETTER", "Recommendation Letter"
+    OTHER_DOCUMENT = "OTHER_DOCUMENT", "Supporting Document"
 
 
 def _generate_app_number() -> str:
@@ -66,6 +71,7 @@ class Application(models.Model):
         settings.AUTH_USER_MODEL, blank=True, related_name="assigned_committee_cases"
     )
     reviewer_remarks = models.TextField(blank=True)
+    custom_responses = models.JSONField(default=dict, blank=True)
     submitted_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
@@ -90,6 +96,8 @@ class Application(models.Model):
                 "title": self.scheme.title,
                 "benefit": self.scheme.benefit_summary,
                 "academicCycle": self.scheme.academic_cycle,
+                "requiredDocuments": self.scheme.required_documents if isinstance(self.scheme.required_documents, list) else [],
+                "customSteps": self.scheme.custom_steps if isinstance(self.scheme.custom_steps, list) else [],
             },
             "status": self.status,
             "declaredPercentage": float(self.declared_percentage) if self.declared_percentage is not None else None,
@@ -97,6 +105,7 @@ class Application(models.Model):
             "recomputedPercentage": float(self.recomputed_percentage) if self.recomputed_percentage is not None else None,
             "ruleEngineResult": self.rule_engine_result,
             "ruleEngineNotes": self.rule_engine_notes,
+            "customResponses": self.custom_responses if isinstance(self.custom_responses, dict) else {},
             "submittedAt": self.submitted_at.isoformat() if self.submitted_at else None,
             "updatedAt": self.updated_at.isoformat(),
         }
@@ -126,6 +135,7 @@ class Document(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="documents")
     doc_type = models.CharField(max_length=32, choices=DocumentType.choices)
+    custom_label = models.CharField(max_length=120, blank=True)
     file_name = models.CharField(max_length=255)
     file_size = models.PositiveIntegerField()
     mime_type = models.CharField(max_length=100, default="application/pdf")
@@ -146,6 +156,7 @@ class Document(models.Model):
         data = {
             "id": str(self.id),
             "docType": self.doc_type,
+            "customLabel": self.custom_label or None,
             "fileName": self.file_name,
             "fileSize": self.file_size,
             "mimeType": self.mime_type,

@@ -151,6 +151,8 @@ def capture_policy(scheme, tenant_id=None, *, include_published=True):
         "maximum_income": scheme.max_annual_income,
         "requires_income_cert": scheme.requires_income_cert,
         "requires_category_cert": scheme.requires_category_cert,
+        "required_documents": scheme.required_documents if isinstance(scheme.required_documents, list) else [],
+        "min_documents_required": scheme.min_documents_required,
     }
     if tenant_id is not None and (grading := published_grading(tenant_id)):
         values["grading_profiles"] = grading
@@ -180,5 +182,8 @@ def notify_assigned_staff(application, user, template):
     )
 
 
-def latest_document(application, doc_type):
-    return application.documents.filter(doc_type=doc_type).exclude(storage_backend=Document.Storage.LEGACY).first()
+def latest_document(application, doc_type, custom_label: str = ""):
+    rows = application.documents.filter(doc_type=doc_type).exclude(storage_backend=Document.Storage.LEGACY)
+    if custom_label:
+        rows = rows.filter(custom_label__iexact=custom_label.strip())
+    return rows.first()
