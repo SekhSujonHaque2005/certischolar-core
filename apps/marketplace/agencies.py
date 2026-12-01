@@ -7,18 +7,21 @@ from urllib.parse import urlsplit
 from django.core.exceptions import ValidationError
 from django.core.validators import URLValidator, validate_email
 from django.db import transaction
+from django.db.models import Q, Sum
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_http_methods, require_POST
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from apps.documents.workflow import command, complete_command
 from apps.identity.authentication import require_roles
 from apps.identity.models import Role
+from apps.institutions.models import InstitutionEvent
 from apps.institutions.operations import audit, date_value, institution, require_permission, require_revision, resource
 from certischolar.api import APIError, json_object, page, text_value
 
-from .models import AgencyEvidence, OpportunityVersion, PublisherAgency
+from .models import AgencyEvidence, DonorTrust, OpportunityVersion, PublisherAgency
 
 APPROVE_AGENCY = "marketplace.verify_agency"
 FIELDS = {
@@ -202,3 +205,61 @@ def agency_transition(request, agency_id):
               expiresOn=row.expires_on.isoformat() if row.expires_on else None)
         complete_command(command_row, row.pk)
     return resource(row, agency_data)
+
+
+@require_GET
+@require_roles(Role.AGENCY, Role.ADMIN)
+def agency_overview(request):
+    """Real PostgreSQL telemetry scoped to the authenticated CSR Agency (or tenant for Admin)."""
+    agencies = agency_rows(request)
+    agency_list = [agency_data(a) for a in agencies]
+    versions = OpportunityVersion.objects.filter(opportunity__agency__in=agencies).select_related("opportunity__agency")
+    published = versions.filter(status=OpportunityVersion.Status.PUBLISHED).count()
+    approved = versions.filter(status=OpportunityVersion.Status.APPROVED).count()
+    submitted = versions.filter(status=OpportunityVersion.Status.SUBMITTED).count()
+    drafts = versions.filter(status=OpportunityVersion.Status.DRAFT).count()
+
+    latest_listings = [
+        {
+            "id": str(v.opportunity_id),
+            "versionId": str(v.pk),
+            "title": v.title,
+            "benefit": v.benefit,
+            "deadline": v.deadline.isoformat(),
+            "status": v.status,
+            "publisher": v.opportunity.agency.name,
+        }
+        for v in versions.order_by("-updated_at", "pk")[:10]
+    ]
+
+    emails = [a["contactEmail"] for a in agency_list if a.get("contactEmail")]
+    trust_filter = Q(contact_email__in=emails) if emails else Q(pk__isnull=True)
+    trust_agg = DonorTrust.objects.filter(trust_filter).aggregate(budget=Sum("budget_inr"), disbursed=Sum("disbursed_inr"))
+
+    events = [
+        {
+            "id": str(ev.pk),
+            "kind": ev.kind,
+            "reason": ev.reason,
+            "createdAt": ev.created_at.isoformat(),
+        }
+        for ev in InstitutionEvent.objects.filter(
+            institution=institution(request),
+            kind__startswith="opportunity.",
+        ).order_by("-created_at")[:8]
+    ]
+
+    return JsonResponse({
+        "agenciesCount": len(agency_list),
+        "verifiedAgenciesCount": sum(1 for a in agency_list if a["authorityCurrent"]),
+        "opportunitiesCount": versions.values("opportunity_id").distinct().count(),
+        "publishedCount": published,
+        "approvedCount": approved,
+        "submittedCount": submitted,
+        "draftCount": drafts,
+        "csrBudgetInr": trust_agg["budget"] or 0,
+        "csrDisbursedInr": trust_agg["disbursed"] or 0,
+        "agencies": agency_list,
+        "listings": latest_listings,
+        "recentActivity": events,
+    })

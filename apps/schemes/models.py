@@ -1,6 +1,7 @@
 """Institutional scholarship scheme catalog and eligibility threshold rules."""
 import uuid
 
+from django.conf import settings
 from django.db import models
 from django.utils import timezone
 
@@ -71,3 +72,18 @@ class ScholarshipScheme(models.Model):
 
     def __str__(self) -> str:
         return f"{self.title} ({self.code})"
+
+
+class SchemeShortlist(models.Model):
+    """Saved bookmark entries for institutional scholarship schemes."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="scheme_shortlist")
+    scheme = models.ForeignKey(ScholarshipScheme, on_delete=models.CASCADE, related_name="shortlisted_by")
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["user", "scheme"], name="uniq_user_scheme_shortlist")
+        ]

@@ -29,7 +29,10 @@ from apps.notifications.publisher import queue_email_notification
 from certischolar.api import is_database_text, uuid_value
 
 from .authentication import is_privileged_user, resolve_portal_user
-from .models import AuthAuditEvent, AuthProvider, EnrollmentConsent, PasswordResetToken, RevokedGatewaySession, Role, User
+from .models import (
+    AuthAuditEvent, AuthProvider, EnrollmentConsent, OnboardingVerification,
+    PasswordResetToken, RevokedGatewaySession, Role, User, UserProfile,
+)
 
 RESET_TTL_MINUTES = 10
 MAX_RESET_ATTEMPTS = 5
@@ -225,6 +228,14 @@ def register_account(request):
                 login_count=1,
             )
             EnrollmentConsent.objects.create(user=user, notice_version=notice, request_id=request.request_id)
+            UserProfile.objects.get_or_create(user=user)
+            OnboardingVerification.objects.get_or_create(
+                user=user,
+                defaults={
+                    "status": OnboardingVerification.Status.PENDING,
+                    "kyc_status": OnboardingVerification.KycStatus.UNVERIFIED,
+                },
+            )
             _audit(
                 "REGISTER",
                 "success",
@@ -847,3 +858,78 @@ def record_audit_event(request):
         detail=detail,
     )
     return JsonResponse({"recorded": True}, status=201)
+
+
+@csrf_exempt
+@require_POST
+@require_internal_secret
+def accept_staff_invitation(request):
+    """Redeem an active Admin StaffInvitation with password setup and onboarding ID verification."""
+    payload, err = _json_body(request)
+    if err:
+        return err
+
+    email = (payload.get("email") or "").strip().lower()
+    full_name = (payload.get("name") or "").strip()
+    password = payload.get("password") or ""
+    ip, ua = _client_meta(payload, request)
+
+    if not email or not full_name or len(password) < 8:
+        return JsonResponse({"error": "Valid email, full name, and 8+ character password are required."}, status=400)
+
+    with transaction.atomic():
+        now = timezone.now()
+        invite = (
+            StaffInvitation.objects.select_for_update(of=("self",))
+            .filter(email=email, closed_at__isnull=True, expires_at__gt=now)
+            .first()
+        )
+        if invite is None or invite.role not in (Role.REVIEWER, Role.COMMITTEE):
+            return JsonResponse({"error": "No active staff invitation found for this email."}, status=404)
+        if User.objects.filter(email=email).exists():
+            return JsonResponse({"error": "An account already exists for this email."}, status=409)
+
+        user = User.objects.create_user(
+            email=email,
+            password=password,
+            full_name=full_name[:160],
+            role=invite.role,
+            tenant_id=invite.institution_id,
+            auth_provider=AuthProvider.PASSWORD,
+            email_verified=True,
+            is_staff=True,
+            last_login=now,
+            last_login_ip=ip,
+            last_login_provider=AuthProvider.PASSWORD,
+            login_count=1,
+        )
+        UserProfile.objects.get_or_create(user=user)
+        OnboardingVerification.objects.get_or_create(
+            user=user,
+            defaults={
+                "status": OnboardingVerification.Status.PENDING,
+                "kyc_status": OnboardingVerification.KycStatus.UNVERIFIED,
+            },
+        )
+        invite.accepted_by = user
+        invite.closed_at = now
+        invite.save(update_fields=["accepted_by", "closed_at"])
+        InstitutionEvent.objects.create(
+            institution_id=invite.institution_id,
+            actor=user,
+            resource_id=str(invite.pk),
+            kind="staff.invitation_accepted",
+            request_id=request.request_id,
+        )
+        _audit(
+            "STAFF_INVITE_ACCEPT",
+            "success",
+            user=user,
+            role=user.role,
+            provider=AuthProvider.PASSWORD,
+            ip_address=ip,
+            user_agent=ua,
+            detail="Invited staff account created and queued for onboarding ID verification.",
+        )
+
+    return JsonResponse({"user": user.to_claims()}, status=201)

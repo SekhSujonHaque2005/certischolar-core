@@ -199,3 +199,133 @@ class RevokedGatewaySession(models.Model):
 
     def __str__(self) -> str:
         return f"RevokedSession({self.sid[:12]}...)"
+
+
+DEFAULT_USER_SETTINGS = {
+    "emailNotifications": True,
+    "inAppNotifications": True,
+    "deadlineReminders": True,
+    "locale": "en",
+    "fontScale": 100,
+    "density": "comfortable",
+    "reducedMotion": False,
+    "personalization": True,
+}
+
+
+class UserProfile(models.Model):
+    """Unified persisted profile, avatar, and role settings across all 5 portals."""
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True, related_name="profile")
+    phone = models.CharField(max_length=32, blank=True)
+    city = models.CharField(max_length=80, blank=True)
+    state = models.CharField(max_length=80, blank=True)
+    bio = models.TextField(blank=True)
+    department = models.CharField(max_length=120, blank=True)
+    education_level = models.CharField(max_length=80, blank=True)
+    category_code = models.CharField(max_length=32, blank=True)
+    gender = models.CharField(max_length=32, blank=True)
+    default_percentage = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    default_annual_income = models.PositiveIntegerField(null=True, blank=True)
+    designation = models.CharField(max_length=120, blank=True)
+    organisation_name = models.CharField(max_length=160, blank=True)
+    avatar_bytes = models.BinaryField(null=True, blank=True)
+    avatar_mime = models.CharField(max_length=64, blank=True)
+    settings_json = models.JSONField(default=dict, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    def merged_settings(self) -> dict:
+        data = dict(DEFAULT_USER_SETTINGS)
+        if isinstance(self.settings_json, dict):
+            data.update(self.settings_json)
+        return data
+
+    def completeness(self) -> int:
+        checks = [
+            bool(self.user.full_name.strip()),
+            bool(self.phone.strip()),
+            bool(self.city.strip()),
+            bool(self.state.strip()),
+            bool(self.bio.strip()),
+        ]
+        if self.user.role == Role.STUDENT:
+            checks.extend([
+                bool(self.user.reg_id),
+                bool(self.department.strip()),
+                self.default_percentage is not None,
+                self.default_annual_income is not None,
+            ])
+        elif self.user.role == Role.AGENCY:
+            checks.extend([bool(self.organisation_name.strip()), bool(self.designation.strip())])
+        else:
+            checks.extend([bool(self.department.strip()), bool(self.designation.strip())])
+        return round((sum(1 for ok in checks if ok) / max(1, len(checks))) * 100)
+
+
+class OnboardingVerification(models.Model):
+    """Glazzarto-inspired identity & authority verification gate before live actions."""
+
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending Document Upload"
+        SUBMITTED = "submitted", "Submitted"
+        UNDER_REVIEW = "under_review", "Under Admin Review"
+        VERIFIED = "verified", "Verified"
+        REJECTED = "rejected", "Rejected"
+
+    class KycStatus(models.TextChoices):
+        UNVERIFIED = "unverified", "Unverified"
+        IN_REVIEW = "in_review", "In Review"
+        APPROVED = "approved", "Approved"
+        ACTION_REQUIRED = "action_required", "Action Required"
+        REJECTED = "rejected", "Rejected"
+
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True, related_name="onboarding")
+    status = models.CharField(max_length=24, choices=Status.choices, default=Status.PENDING, db_index=True)
+    kyc_status = models.CharField(max_length=24, choices=KycStatus.choices, default=KycStatus.UNVERIFIED)
+    document_type = models.CharField(max_length=64, blank=True)
+    file_name = models.CharField(max_length=255, blank=True)
+    mime_type = models.CharField(max_length=100, blank=True)
+    file_bytes = models.BinaryField(null=True, blank=True)
+    sha256_checksum = models.CharField(max_length=64, blank=True, db_index=True)
+    declared_data = models.JSONField(default=dict, blank=True)
+    ocr_summary = models.JSONField(default=dict, blank=True)
+    risk_score = models.PositiveSmallIntegerField(default=0)
+    risk_level = models.CharField(max_length=16, default="LOW")
+    risk_factors = models.JSONField(default=list, blank=True)
+    rejection_reason = models.TextField(blank=True)
+    reviewer_notes = models.TextField(blank=True)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    reviewed_by = models.ForeignKey(
+        User, null=True, blank=True, on_delete=models.SET_NULL, related_name="reviewed_onboardings"
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    @property
+    def is_verified(self) -> bool:
+        return self.status == self.Status.VERIFIED and self.kyc_status == self.KycStatus.APPROVED
+
+    def to_summary(self, *, include_ocr: bool = True) -> dict:
+        data = {
+            "userId": str(self.user_id),
+            "status": self.status,
+            "kycStatus": self.kyc_status,
+            "isVerified": self.is_verified,
+            "documentType": self.document_type,
+            "fileName": self.file_name,
+            "mimeType": self.mime_type,
+            "hasDocument": bool(self.file_bytes),
+            "documentUrl": f"/api/v1/account/onboarding/{self.user_id}/document/" if self.file_bytes else None,
+            "declaredData": self.declared_data,
+            "riskScore": self.risk_score,
+            "riskLevel": self.risk_level,
+            "riskFactors": self.risk_factors,
+            "rejectionReason": self.rejection_reason,
+            "reviewerNotes": self.reviewer_notes,
+            "submittedAt": self.submitted_at.isoformat() if self.submitted_at else None,
+            "reviewedAt": self.reviewed_at.isoformat() if self.reviewed_at else None,
+            "updatedAt": self.updated_at.isoformat() if self.updated_at else None,
+        }
+        if include_ocr:
+            data["ocrSummary"] = self.ocr_summary
+        return data

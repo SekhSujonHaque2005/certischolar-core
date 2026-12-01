@@ -7422,6 +7422,362 @@ paths:
                 $ref: "#/components/schemas/ReviewEscalationPage"
         default:
           $ref: "#/components/responses/Error"
+  /internal/v1/auth/accept-invitation:
+    post:
+      operationId: "acceptStaffInvitationInternal"
+      summary: "Redeem an active staff invitation with initial password and queue onboarding KYC"
+      tags: ["InternalAuth"]
+      responses:
+        "201":
+          description: "Staff user created"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/profile/:
+    get:
+      operationId: "getAccountProfile"
+      summary: "Get unified profile and onboarding verification state"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Account profile"
+        default:
+          $ref: "#/components/responses/Error"
+    patch:
+      operationId: "updateAccountProfile"
+      summary: "Update editable profile fields"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Updated account profile"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/avatar/:
+    post:
+      operationId: "uploadAccountAvatar"
+      summary: "Upload profile avatar image"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Avatar uploaded"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      operationId: "deleteAccountAvatar"
+      summary: "Remove uploaded profile avatar"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Avatar removed"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/avatar/{user_id}/:
+    get:
+      operationId: "getAccountAvatar"
+      summary: "Stream user profile avatar"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "Avatar bytes"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/settings/:
+    get:
+      operationId: "getAccountSettings"
+      summary: "Get persisted user settings"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Settings object"
+        default:
+          $ref: "#/components/responses/Error"
+    patch:
+      operationId: "updateAccountSettings"
+      summary: "Update persisted user settings"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Updated settings object"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/change-password/:
+    post:
+      operationId: "changeAccountPassword"
+      summary: "Rotate account password after verifying current password"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Password updated"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/onboarding/:
+    get:
+      operationId: "getOnboardingVerification"
+      summary: "Get current onboarding verification status and OCR summary"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Onboarding state"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: "submitOnboardingVerification"
+      summary: "Upload onboarding verification document for multi-model OCR, risk scoring, and Admin review"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      responses:
+        "201":
+          description: "Onboarding submitted for Admin review"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/account/onboarding/{user_id}/document/:
+    get:
+      operationId: "getOnboardingDocument"
+      summary: "Preview uploaded onboarding identity or authority file"
+      tags: ["Identity"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "Document bytes"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/agencies/overview/:
+    get:
+      operationId: "getAgencyOverview"
+      summary: "Get scoped agency organizations, listings, and CSR budget telemetry"
+      tags: ["Agencies"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Agency overview telemetry"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/ai/assist/:
+    post:
+      operationId: "generateAiAssist"
+      summary: "Generate institutional draft copy across profile, student, reviewer, committee, admin, and agency fields"
+      tags: ["Intelligence"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Generated text payload"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/admin/verifications/:
+    get:
+      operationId: "listAdminVerifications"
+      summary: "List tenant onboarding verification submissions for Admin review"
+      tags: ["Admin"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Paged verifications"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/admin/verifications/{user_id}/:
+    get:
+      operationId: "getAdminVerification"
+      summary: "Inspect full onboarding verification, OCR extraction, and ML risk score"
+      tags: ["Admin"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "Full user profile & verification details"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/admin/verifications/{user_id}/decision/:
+    post:
+      operationId: "decideAdminVerification"
+      summary: "Approve, request re-upload, or reject user onboarding verification"
+      tags: ["Admin"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: user_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "Verification decision recorded"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/admin/staff/provision/:
+    post:
+      operationId: "provisionStaffAccount"
+      summary: "Directly provision a Reviewer or Committee account"
+      tags: ["Admin"]
+      security:
+        - PortalBearer: []
+      responses:
+        "201":
+          description: "Staff account provisioned"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/applications/{application_id}/messages/:
+    get:
+      operationId: "listApplicationMessages"
+      summary: "List clarification messages on an application"
+      tags: ["Documents"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: application_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: "Messages page"
+        default:
+          $ref: "#/components/responses/Error"
+    post:
+      operationId: "postApplicationMessage"
+      summary: "Post clarification message on an application"
+      tags: ["Documents"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: application_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "201":
+          description: "Message created"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/documents/vault/:
+    get:
+      operationId: "listDocumentVault"
+      summary: "List deduplicated verified documents owned by the user"
+      tags: ["Documents"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Vault document list"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/notifications/inbox/read-all/:
+    post:
+      operationId: "markAllInboxRead"
+      summary: "Mark all unread inbox notifications read for the active portal user"
+      tags: ["Notifications"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Marked read count"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/schemes/match/:
+    get:
+      operationId: "matchSchemes"
+      summary: "Compute eligibility match score and gaps across open schemes"
+      tags: ["Schemes"]
+      responses:
+        "200":
+          description: "Ranked scheme matches"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/schemes/shortlist/:
+    get:
+      operationId: "listSchemeShortlist"
+      summary: "List student's shortlisted schemes"
+      tags: ["Schemes"]
+      security:
+        - PortalBearer: []
+      responses:
+        "200":
+          description: "Shortlisted schemes"
+        default:
+          $ref: "#/components/responses/Error"
+  /api/v1/schemes/shortlist/{code}/:
+    post:
+      operationId: "addSchemeShortlist"
+      summary: "Bookmark a scheme"
+      tags: ["Schemes"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "201":
+          description: "Added"
+        default:
+          $ref: "#/components/responses/Error"
+    delete:
+      operationId: "removeSchemeShortlist"
+      summary: "Remove a scheme bookmark"
+      tags: ["Schemes"]
+      security:
+        - PortalBearer: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "Removed"
+        default:
+          $ref: "#/components/responses/Error"
 components:
   securitySchemes:
     SandboxPartnerBearer:

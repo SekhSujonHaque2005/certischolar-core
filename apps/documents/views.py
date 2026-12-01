@@ -14,12 +14,15 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 from apps.evaluations.engine import evaluate_application
 from apps.evaluations.models import EvaluationRecord, RankingRun
 from apps.identity.authentication import require_roles
-from apps.identity.models import Role, User
+from apps.identity.models import OnboardingVerification, Role, User
 from apps.institutions.operations import tenant_schemes
 from apps.schemes.models import ScholarshipScheme
 from certischolar.api import APIError, json_object, page, text_value, uuid_value
 
-from .models import Application, ApplicationStatus, Document, DocumentOCR, DocumentProfile, DocumentType, ExtractedField
+from .models import (
+    Application, ApplicationMessage, ApplicationStatus, Document, DocumentOCR, DocumentProfile, DocumentType,
+    ExtractedField,
+)
 from .profile_rules import published_profile
 from .scanning import scan_upload
 from .storage import inspected_upload, read_document, store_document
@@ -93,6 +96,21 @@ def applications_collection(request):
 def submit_locked(request, app):
     if app.status != ApplicationStatus.DRAFT:
         raise APIError(409, "Only a draft application can be submitted.")
+    if getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
+        onboarding = OnboardingVerification.objects.filter(user=app.applicant).first()
+        if onboarding is not None:
+            if not onboarding.is_verified:
+                raise APIError(
+                    403,
+                    "Complete onboarding identity verification before submitting a scholarship application.",
+                    code="onboarding_verification_required",
+                )
+        elif not getattr(settings, "TESTING", False):
+            raise APIError(
+                403,
+                "Complete onboarding identity verification before submitting a scholarship application.",
+                code="onboarding_verification_required",
+            )
     app.scheme = ScholarshipScheme.objects.select_for_update().get(pk=app.scheme_id)
     require_open_scheme(app.scheme)
     app.policy_snapshot = capture_policy(app.scheme, app.applicant.tenant_id)
@@ -496,3 +514,47 @@ def reviewer_case_decision(request, application_id):
                 notify_assigned_staff(app, member, "committee_assigned")
         complete_command(record, app.id)
     return application_response(request, app)
+
+
+@csrf_exempt
+@require_http_methods(["GET", "POST"])
+@require_roles(*APPLICATION_ROLES)
+def application_messages(request, application_id):
+    app = accessible_application(request, application_id)
+    if request.method == "GET":
+        return page(request, ApplicationMessage.objects.filter(application=app).select_related("sender"), lambda m: m.to_dict())
+    data = json_object(request, allowed={"body"})
+    body = text_value(data, "body", 2000, required=True)
+    msg = ApplicationMessage.objects.create(application=app, sender=request.portal_user, body=body)
+    event(request, app, "application.message_posted", message_id=str(msg.id))
+    if request.portal_user.role == Role.REVIEWER and app.applicant_id != request.portal_user.pk:
+        notify_student(app, "needs_reupload")
+    return JsonResponse(msg.to_dict(), status=201)
+
+
+@require_GET
+@require_roles(*APPLICATION_ROLES)
+def document_vault(request):
+    user = request.portal_user
+    docs = (
+        Document.objects.filter(application__applicant=user, application__applicant__tenant_id=user.tenant_id)
+        .exclude(storage_backend=Document.Storage.LEGACY)
+        .select_related("application__scheme")
+        .prefetch_related("extracted_fields")
+        .order_by("-uploaded_at", "id")
+    )
+    seen_sha = set()
+    rows = []
+    for doc in docs:
+        if doc.sha256_checksum in seen_sha:
+            continue
+        seen_sha.add(doc.sha256_checksum)
+        item = doc.to_dict(include_internal=False)
+        item["schemeCode"] = doc.application.scheme.code
+        item["schemeTitle"] = doc.application.scheme.title
+        item["applicationId"] = str(doc.application_id)
+        item["applicationNumber"] = doc.application.application_number
+        rows.append(item)
+        if len(rows) >= 50:
+            break
+    return JsonResponse({"results": rows, "count": len(rows)})

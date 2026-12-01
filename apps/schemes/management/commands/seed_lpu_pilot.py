@@ -9,9 +9,10 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.documents.models import Application, ApplicationStatus
-from apps.identity.models import AuthProvider, Role, User
+from apps.identity.models import AuthProvider, OnboardingVerification, Role, User, UserProfile
 from apps.institutions.models import AcademicCycle, Department, Institution
 from apps.institutions.operations import LEGACY_TENANT
+from apps.institutions.schemes import ensure_default_scheme_policy
 from apps.marketplace.models import DonorTrust, GrantPledge, Opportunity, OpportunityVersion, PublisherAgency
 from apps.schemes.models import ScholarshipScheme
 
@@ -212,6 +213,22 @@ PILOT_USERS = [
         "is_superuser": True,
     },
     {
+        "email": "approver.pilot@certischolar.company",
+        "reg_id": None,
+        "full_name": "Approving Officer (Pilot)",
+        "role": Role.ADMIN,
+        "is_staff": True,
+        "is_superuser": True,
+    },
+    {
+        "email": "committee2.pilot@certischolar.company",
+        "reg_id": None,
+        "full_name": "Second Committee Member (Pilot)",
+        "role": Role.COMMITTEE,
+        "is_staff": True,
+        "is_superuser": False,
+    },
+    {
         "email": "agency.pilot@certischolar.company",
         "reg_id": None,
         "full_name": "CSR Agency Representative (Pilot)",
@@ -288,6 +305,8 @@ class Command(BaseCommand):
             raise CommandError("Supply --password or PILOT_SEED_PASSWORD with at least 12 characters when using --with-accounts.")
 
         users = {}
+        users_by_email = {}
+        now = timezone.now()
         for spec in PILOT_USERS:
             user = User.objects.filter(email=spec["email"]).first()
             if user is None:
@@ -316,9 +335,39 @@ class Command(BaseCommand):
                 if options["reset_passwords"]:
                     user.set_password(password)
                 user.save()
-            users[spec["role"]] = user
+            users.setdefault(spec["role"], user)
+            users_by_email[spec["email"]] = user
 
-        now = timezone.now()
+            UserProfile.objects.get_or_create(
+                user=user,
+                defaults={
+                    "city": "Phagwara",
+                    "state": "Punjab",
+                    "department": "School of Computer Science and Engineering"
+                    if spec["role"] == Role.STUDENT
+                    else "Division of Financial Aid and Scholarships",
+                    "default_percentage": Decimal("91.50") if spec["role"] == Role.STUDENT else None,
+                    "default_annual_income": 185000 if spec["role"] == Role.STUDENT else None,
+                    "organisation_name": "Northern India Student Inclusion CSR Trust" if spec["role"] == Role.AGENCY else "",
+                },
+            )
+            OnboardingVerification.objects.update_or_create(
+                user=user,
+                defaults={
+                    "status": OnboardingVerification.Status.VERIFIED,
+                    "kyc_status": OnboardingVerification.KycStatus.APPROVED,
+                    "document_type": "CSR_TRUST_DEED" if spec["role"] == Role.AGENCY else "STUDENT_ID" if spec["role"] == Role.STUDENT else "STAFF_ID",
+                    "risk_score": 4,
+                    "risk_level": "LOW",
+                    "risk_factors": [{"code": "CLEAN_PROFILE_MATCH", "label": "Institutional pilot account pre-verified", "impact": "LOW"}],
+                    "reviewed_at": now,
+                },
+            )
+
+        admin_actor = users_by_email["approver.pilot@certischolar.company"]
+        for scheme in schemes.values():
+            ensure_default_scheme_policy(scheme, admin_actor, LEGACY_TENANT)
+
         agency, _ = PublisherAgency.objects.update_or_create(
             institution=lpu,
             registration_id="CSR-LPU-PILOT-2027",
@@ -385,10 +434,10 @@ class Command(BaseCommand):
                 "submitted_at": now - timedelta(days=5),
             },
         )
-        app2.committee_members.add(users[Role.COMMITTEE])
+        app2.committee_members.add(users[Role.COMMITTEE], users_by_email["committee2.pilot@certischolar.company"])
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"Seeded {lpu.id}, {len(schemes)} active schemes, {len(users)} role accounts, 1 verified agency listing, and 2 pilot applications ({app1.application_number}, {app2.application_number})."
+                f"Seeded {lpu.id}, {len(schemes)} active schemes (+published policies), {len(users_by_email)} pre-verified role accounts, 1 verified agency listing, and 2 pilot applications ({app1.application_number}, {app2.application_number})."
             )
         )

@@ -1,0 +1,172 @@
+import json
+from datetime import timedelta
+
+import pytest
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
+from django.test import override_settings
+from django.utils import timezone
+
+from apps.identity.authentication import encode_hs256_jwt
+from apps.identity.models import OnboardingVerification, Role, User
+from apps.institutions.models import Institution, StaffInvitation
+from apps.notifications.models import InboxNotification
+from apps.schemes.models import ScholarshipScheme
+
+SECRET = "jwt-test-secret"
+
+
+def _bearer(user: User) -> dict:
+    return {"HTTP_AUTHORIZATION": f"Bearer {encode_hs256_jwt(user, SECRET, acr=user.last_oidc_acr)}"}
+
+
+@pytest.mark.django_db
+@override_settings(AUTH_JWT_SECRET=SECRET, OIDC_REQUIRED_ACR="cs-loa2", REQUIRE_APPROVED_SCHEME_POLICY=False)
+def test_onboarding_verification_gate_ocr_and_admin_approval(client):
+    call_command("seed_schemes")
+    Institution.objects.update_or_create(id="lpu-main", defaults={"name": "LPU", "active": True, "sandbox_only": False})
+    ScholarshipScheme.objects.filter(code="lpu-ews-2026").update(deadline=timezone.localdate() + timedelta(days=10))
+
+    admin = User.objects.create_user(
+        email="admin.verify@lpu.in", full_name="Admin Officer", role=Role.ADMIN,
+        is_staff=True, is_superuser=True, last_oidc_acr="cs-loa2",
+    )
+    student = User.objects.create_user(
+        email="new.student@lpu.in", full_name="Ananya Sharma", reg_id="12209999",
+        role=Role.STUDENT, password="StrongPass!123",
+    )
+    OnboardingVerification.objects.create(
+        user=student,
+        status=OnboardingVerification.Status.PENDING,
+        kyc_status=OnboardingVerification.KycStatus.UNVERIFIED,
+    )
+
+    blocked = client.post(
+        "/api/v1/applications/",
+        data=json.dumps({"scheme_code": "lpu-ews-2026", "declared_percentage": 88.5, "declared_annual_income": 150000, "submit": True}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert blocked.status_code == 403
+    assert blocked.json()["code"] == "onboarding_verification_required"
+
+    pdf_bytes = b"%PDF-1.4\nName: Ananya Sharma\nPercentage: 88.5%\nAnnual Income: 150000\n"
+    upload = client.post(
+        "/api/v1/account/onboarding/",
+        data={
+            "document_type": "STUDENT_ID",
+            "declared_data": json.dumps({"fullName": "Ananya Sharma", "percentage": 88.5, "annualIncome": 150000}),
+            "file": SimpleUploadedFile("id_card.pdf", pdf_bytes, content_type="application/pdf"),
+        },
+        **_bearer(student),
+    )
+    assert upload.status_code == 201
+    assert upload.json()["status"] == "under_review"
+    assert upload.json()["riskScore"] >= 0
+
+    queue = client.get("/api/v1/admin/verifications/?status=under_review", **_bearer(admin))
+    assert queue.status_code == 200
+    assert any(item["userId"] == str(student.pk) for item in queue.json()["results"])
+
+    decision = client.post(
+        f"/api/v1/admin/verifications/{student.pk}/decision/",
+        data=json.dumps({"action": "APPROVE", "notes": "Student ID matches OCR record."}),
+        content_type="application/json",
+        **_bearer(admin),
+    )
+    assert decision.status_code == 200
+    assert decision.json()["onboarding"]["isVerified"] is True
+
+    allowed = client.post(
+        "/api/v1/applications/",
+        data=json.dumps({"scheme_code": "lpu-ews-2026", "declared_percentage": 88.5, "declared_annual_income": 150000, "submit": True}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert allowed.status_code == 201
+
+
+@pytest.mark.django_db
+@override_settings(AUTH_JWT_SECRET=SECRET, OIDC_REQUIRED_ACR="cs-loa2", CORE_INTERNAL_SECRET="internal-sec")
+def test_profile_settings_password_staff_invite_inbox_ai_and_match(client):
+    call_command("seed_lpu_pilot", "--with-accounts", "--password", "PilotStrongPass123!")
+    student = User.objects.get(email="student.pilot@certischolar.company")
+    reviewer = User.objects.get(email="reviewer.pilot@certischolar.company")
+    reviewer.last_oidc_acr = "cs-loa2"
+    reviewer.save(update_fields=["last_oidc_acr"])
+    admin = User.objects.get(email="admin.pilot@certischolar.company")
+    admin.last_oidc_acr = "cs-loa2"
+    admin.save(update_fields=["last_oidc_acr"])
+
+    assert User.objects.filter(email="approver.pilot@certischolar.company").exists()
+    assert User.objects.filter(email="committee2.pilot@certischolar.company").exists()
+    assert OnboardingVerification.objects.get(user=student).is_verified is True
+
+    prof_patch = client.patch(
+        "/api/v1/account/profile/",
+        data=json.dumps({"phone": "+91 9876543210", "city": "Phagwara", "state": "Punjab", "bio": "BTech scholar."}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert prof_patch.status_code == 200
+    assert prof_patch.json()["profileCompleteness"] >= 80
+
+    png_header = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    avatar_res = client.post(
+        "/api/v1/account/avatar/",
+        data={"file": SimpleUploadedFile("avatar.png", png_header, content_type="image/png")},
+        **_bearer(student),
+    )
+    assert avatar_res.status_code == 200
+    assert "/api/v1/account/avatar/" in avatar_res.json()["avatarUrl"]
+
+    settings_res = client.patch(
+        "/api/v1/account/settings/",
+        data=json.dumps({"locale": "hi", "fontScale": 110, "density": "compact"}),
+        content_type="application/json",
+        **_bearer(reviewer),
+    )
+    assert settings_res.status_code == 200
+    assert settings_res.json()["locale"] == "hi"
+
+    InboxNotification.objects.create(recipient=reviewer, kind="reviewer_assigned")
+    inbox_res = client.get("/api/v1/notifications/inbox/", **_bearer(reviewer))
+    assert inbox_res.status_code == 200
+    assert inbox_res.json()["count"] >= 1
+    assert client.post("/api/v1/notifications/inbox/read-all/", {}, content_type="application/json", **_bearer(reviewer)).status_code == 200
+
+    match_res = client.get("/api/v1/schemes/match/?percentage=90&income=180000", **_bearer(student))
+    assert match_res.status_code == 200
+    assert match_res.json()["count"] >= 6
+    assert "matchScore" in match_res.json()["results"][0]
+
+    ai_res = client.post(
+        "/api/v1/ai/assist/",
+        data=json.dumps({"task": "profile_bio", "context": {"name": student.full_name, "department": "CSE"}}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert ai_res.status_code == 200
+    assert ai_res.json()["text"]
+
+    invite = StaffInvitation.objects.create(
+        institution_id="lpu-main",
+        email="new.reviewer@lpu.in",
+        role=Role.REVIEWER,
+        invited_by=admin,
+        expires_at=timezone.now() + timedelta(days=3),
+    )
+    accept = client.post(
+        "/internal/v1/auth/accept-invitation",
+        data=json.dumps({"email": invite.email, "name": "Invited Verifier", "password": "VerifierPass!123"}),
+        content_type="application/json",
+        HTTP_X_INTERNAL_SECRET="internal-sec",
+    )
+    assert accept.status_code == 201
+    assert OnboardingVerification.objects.get(user__email=invite.email).status == "pending"
+
+    agency_user = User.objects.get(email="agency.pilot@certischolar.company")
+    ag_overview = client.get("/api/v1/agencies/overview/", **_bearer(agency_user))
+    assert ag_overview.status_code == 200
+    assert ag_overview.json()["agenciesCount"] == 1
+    assert ag_overview.json()["publishedCount"] == 1

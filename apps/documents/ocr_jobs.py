@@ -91,6 +91,31 @@ def claim():
 
 def extract(document):
     data = read_document(document)
+    if getattr(settings, "AI_SPACE_URL", ""):
+        from services.ai_client import analyze_document_remote
+
+        applicant = document.application.applicant
+        declared = {
+            "fullName": applicant.full_name,
+            "regId": applicant.reg_id or "",
+            "percentage": float(document.application.declared_percentage)
+            if document.application.declared_percentage is not None
+            else None,
+            "annualIncome": document.application.declared_annual_income,
+        }
+        remote = analyze_document_remote(
+            data,
+            mime_type=document.mime_type,
+            doc_type=document.doc_type,
+            tenant=applicant.tenant_id,
+            declared_profile=declared,
+        )
+        if remote and isinstance(remote.get("pages"), list):
+            return {
+                "pages": remote["pages"],
+                "reason": remote.get("reason", ""),
+                "credential": remote.get("credential"),
+            }
     args = [
         "-m", "services.ocr.engine", document.mime_type,
         "--languages", settings.DOCUMENT_OCR_LANGUAGES,

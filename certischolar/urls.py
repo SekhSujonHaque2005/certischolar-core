@@ -7,7 +7,7 @@ from apps.documents.provider_sandbox import complete_provider_check, provider_ch
 from apps.documents.reprocessing import archived_ocr_run, ocr_runs
 from apps.documents.source_checks import document_source_check, document_source_checks
 from apps.documents.verification import document_verification
-from apps.identity import views as identity_views
+from apps.identity import account_views, views as identity_views
 from apps.notifications import inbox
 
 urlpatterns = [
@@ -17,6 +17,8 @@ urlpatterns = [
     path("internal/v1/auth/", include("apps.identity.urls")),
     path("internal/v1/notify/", include("apps.notifications.urls")),
     path("api/v1/auth/session/", identity_views.portal_session, name="portal-session"),
+    path("api/v1/account/", include("apps.identity.account_urls")),
+    path("api/v1/ai/assist/", account_views.ai_assist, name="ai-assist"),
     path("api/v1/admin/", include("apps.institutions.urls")),
     path("api/v1/policy/", include("apps.institutions.policy_urls")),
     path("api/v1/support/", include("apps.institutions.support_urls")),
@@ -27,6 +29,7 @@ urlpatterns = [
     path("api/v1/partners/", include("apps.exchange.partner_urls")),
     path("api/v1/passports/", include("apps.exchange.passport_urls")),
     path("api/v1/applications/", include("apps.documents.urls")),
+    path("api/v1/documents/vault/", document_views.document_vault, name="documents-vault"),
     path("api/v1/documents/upload/", document_views.upload_document, name="documents-upload"),
     path("api/v1/documents/<uuid:document_id>/", document_views.document_detail, name="document-detail"),
     path("api/v1/documents/<uuid:document_id>/ocr-runs/", ocr_runs, name="document-ocr-runs"),
@@ -45,6 +48,7 @@ urlpatterns = [
     path("api/v1/committee/", include("apps.committees.urls")),
     path("api/v1/analytics/", include("apps.intelligence.urls")),
     path("api/v1/notifications/inbox/", inbox.list_inbox, name="notification-inbox"),
+    path("api/v1/notifications/inbox/read-all/", inbox.mark_all_read, name="notification-mark-all-read"),
     path("api/v1/notifications/inbox/<uuid:notification_id>/read/", inbox.mark_read, name="notification-mark-read"),
     path("api/v1/webhooks/notify/", include("apps.notifications.webhook_urls")),
 ]

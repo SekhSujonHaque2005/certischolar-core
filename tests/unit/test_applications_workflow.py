@@ -187,7 +187,7 @@ def test_end_to_end_application_review_and_committee_quorum(client):
     assert {item["kind"] for item in inbox["results"]} == {"application_submitted", "scholar_passport_issued"}
     notification = inbox["results"][0]
     mark_url = f"/api/v1/notifications/inbox/{notification['id']}/read/"
-    assert client.post(mark_url, {}, content_type="application/json", **_bearer(reviewer)).status_code == 403
+    assert client.post(mark_url, {}, content_type="application/json", **_bearer(reviewer)).status_code == 404
     marked = client.post(mark_url, {}, content_type="application/json", **_bearer(student))
     assert marked.status_code == 200 and marked.json()["readAt"]
     assert client.get("/api/v1/notifications/inbox/?unread=true", **_bearer(student)).json()["count"] == 1

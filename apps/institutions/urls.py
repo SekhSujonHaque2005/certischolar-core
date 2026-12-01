@@ -3,12 +3,16 @@ from django.urls import path
 from apps.documents import escalations, profiles
 from apps.notifications import templates
 
-from . import reports, schemes, support, views
+from . import reports, schemes, support, verification_views, views
 
 urlpatterns = [
     path("institution/", views.institution_settings, name="institution-settings"),
     path("staff/", views.staff, name="institution-staff"),
+    path("staff/provision/", verification_views.provision_staff, name="institution-staff-provision"),
     path("staff/<uuid:user_id>/", views.staff_detail, name="institution-staff-detail"),
+    path("verifications/", verification_views.verifications_list, name="institution-verifications"),
+    path("verifications/<uuid:user_id>/", verification_views.verification_detail, name="institution-verification-detail"),
+    path("verifications/<uuid:user_id>/decision/", verification_views.verification_decision, name="institution-verification-decision"),
     path("staff-invitations/", views.invitations, name="institution-invitations"),
     path("staff-invitations/<uuid:invitation_id>/", views.invitation, name="institution-invitation"),
     path("departments/", views.department_collection, name="institution-departments"),

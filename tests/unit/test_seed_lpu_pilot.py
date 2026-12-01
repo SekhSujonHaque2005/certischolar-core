@@ -4,7 +4,8 @@ from django.core.management.base import CommandError
 from django.test import override_settings
 
 from apps.documents.models import Application
-from apps.identity.models import User
+from apps.evaluations.models import SchemePolicy
+from apps.identity.models import OnboardingVerification, User
 from apps.marketplace.models import DonorTrust, OpportunityVersion, PublisherAgency
 from apps.schemes.models import ScholarshipScheme
 
@@ -29,7 +30,9 @@ def test_seed_lpu_pilot_with_accounts_and_password_guard():
         call_command("seed_lpu_pilot", with_accounts=True, password="short")
 
     call_command("seed_lpu_pilot", with_accounts=True, password="PilotSeed#2027Strong")
-    assert User.objects.filter(tenant_id="lpu-main").count() == 5
+    assert User.objects.filter(tenant_id="lpu-main").count() == 7
+    assert SchemePolicy.objects.filter(tenant_id="lpu-main", status=SchemePolicy.Status.PUBLISHED).count() == 6
+    assert OnboardingVerification.objects.filter(user__tenant_id="lpu-main", status=OnboardingVerification.Status.VERIFIED).count() == 7
     assert PublisherAgency.objects.filter(status=PublisherAgency.Status.VERIFIED).count() == 1
     assert OpportunityVersion.objects.filter(status=OpportunityVersion.Status.PUBLISHED).count() == 1
     assert Application.objects.count() == 2

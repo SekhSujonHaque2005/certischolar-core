@@ -203,6 +203,13 @@ DOCUMENT_OCR_ENABLED = os.getenv("DOCUMENT_OCR_ENABLED", "").strip().lower() in 
 DOCUMENT_OCR_LANGUAGES = os.getenv("DOCUMENT_OCR_LANGUAGES", "eng+hin+pan").strip()
 DOCUMENT_OCR_MODEL_DIR = os.getenv("DOCUMENT_OCR_MODEL_DIR", "").strip()
 DOCUMENT_CREDENTIAL_TRUST_CONFIG = os.getenv("DOCUMENT_CREDENTIAL_TRUST_CONFIG", "").strip()
+AI_SPACE_URL = os.getenv("AI_SPACE_URL", "").strip().rstrip("/")
+AI_SERVICE_SECRET = os.getenv("AI_SERVICE_SECRET", "").strip()
+GROQ_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
+HF_API_TOKEN = os.getenv("HF_API_TOKEN", "").strip()
+ONBOARDING_VERIFICATION_REQUIRED = os.getenv("ONBOARDING_VERIFICATION_REQUIRED", "true").strip().lower() not in {"0", "false", "no"}
+SCHEME_SELF_APPROVAL_ALLOWED = os.getenv("SCHEME_SELF_APPROVAL_ALLOWED", "").strip().lower() in {"1", "true", "yes"}
 DOCUMENT_VERIFICATION_SANDBOX = os.getenv("DOCUMENT_VERIFICATION_SANDBOX", "").strip().lower() in {"1", "true", "yes"}
 if DOCUMENT_VERIFICATION_SANDBOX and not DEBUG:
     raise RuntimeError("The verification sandbox requires a local development configuration.")

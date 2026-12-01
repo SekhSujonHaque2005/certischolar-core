@@ -158,7 +158,7 @@ class NotificationTemplate(models.Model):
 class InboxNotification(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     recipient = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
-    application = models.ForeignKey("documents.Application", on_delete=models.CASCADE)
+    application = models.ForeignKey("documents.Application", null=True, blank=True, on_delete=models.CASCADE)
     kind = models.CharField(max_length=64)
     created_at = models.DateTimeField(auto_now_add=True)
     read_at = models.DateTimeField(null=True, blank=True)

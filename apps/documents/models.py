@@ -450,3 +450,27 @@ class WorkflowCommand(models.Model):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=["actor", "operation", "key"], name="cs_workflow_actor_op_key")]
+
+
+class ApplicationMessage(models.Model):
+    """Clarification and verification message thread scoped to a single application."""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name="messages")
+    sender = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="application_messages")
+    body = models.CharField(max_length=2000)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["created_at", "id"]
+
+    def to_dict(self) -> dict:
+        return {
+            "id": str(self.id),
+            "applicationId": str(self.application_id),
+            "senderId": str(self.sender_id),
+            "senderName": self.sender.full_name,
+            "senderRole": self.sender.role,
+            "body": self.body,
+            "createdAt": self.created_at.isoformat(),
+        }

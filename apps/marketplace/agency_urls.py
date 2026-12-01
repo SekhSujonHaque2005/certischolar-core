@@ -3,6 +3,7 @@ from django.urls import path
 from . import agencies, agency_evidence, opportunities
 
 urlpatterns = [
+    path("overview/", agencies.agency_overview, name="agency-overview"),
     path("", agencies.agency_collection, name="agency-collection"),
     path("<uuid:agency_id>/", agencies.agency_detail, name="agency-detail"),
     path("<uuid:agency_id>/transition/", agencies.agency_transition, name="agency-transition"),

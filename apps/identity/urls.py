@@ -11,4 +11,5 @@ urlpatterns = [
     path("password-reset/request", views.request_password_reset, name="internal-auth-reset-request"),
     path("password-reset/confirm", views.confirm_password_reset, name="internal-auth-reset-confirm"),
     path("audit", views.record_audit_event, name="internal-auth-audit"),
+    path("accept-invitation", views.accept_staff_invitation, name="internal-auth-accept-invitation"),
 ]

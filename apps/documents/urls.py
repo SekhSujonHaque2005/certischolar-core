@@ -30,5 +30,6 @@ urlpatterns = [
     path("<uuid:application_id>/submit/", views.submit_application, name="application-submit"),
     path("<uuid:application_id>/withdraw/", views.withdraw_application, name="application-withdraw"),
     path("<uuid:application_id>/assignment/", views.assign_application, name="application-assignment"),
+    path("<uuid:application_id>/messages/", views.application_messages, name="application-messages"),
     path("<uuid:application_id>/audit/", views.application_audit, name="application-audit"),
 ]

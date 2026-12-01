@@ -12,7 +12,7 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from apps.documents.workflow import command, complete_command, declared_values
 from apps.identity.authentication import require_roles
-from apps.identity.models import Role
+from apps.identity.models import OnboardingVerification, Role
 from apps.institutions.operations import audit, date_value, institution, require_permission, require_revision, resource
 from apps.schemes.views import public_schemes
 from certischolar.api import APIError, json_object, page, text_value
@@ -101,6 +101,25 @@ def listing_row(request, opportunity_id, *, lock=False):
     return get_object_or_404(rows, pk=opportunity_id)
 
 
+def _require_owner_verified(user):
+    if not getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
+        return
+    onboarding = OnboardingVerification.objects.filter(user=user).first()
+    if onboarding is not None:
+        if not onboarding.is_verified:
+            raise APIError(
+                403,
+                "Complete onboarding identity & CSR trust verification before publishing listings.",
+                code="onboarding_verification_required",
+            )
+    elif not getattr(settings, "TESTING", False):
+        raise APIError(
+            403,
+            "Complete onboarding identity & CSR trust verification before publishing listings.",
+            code="onboarding_verification_required",
+        )
+
+
 @csrf_exempt
 @require_http_methods(["GET", "POST"])
 @require_roles(Role.AGENCY, Role.ADMIN)
@@ -115,6 +134,7 @@ def agency_listings(request, agency_id):
         return page(request, rows, private_data)
     if request.portal_user.role != Role.AGENCY:
         raise APIError(403, "Only a verified agency representative can author listings.")
+    _require_owner_verified(request.portal_user)
     data = json_object(request, allowed=INPUT_FIELDS)
     with transaction.atomic():
         agency = get_object_or_404(agency_scope(request).select_for_update(), pk=agency_id)

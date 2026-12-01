@@ -2,6 +2,7 @@
 
 from decimal import Decimal, InvalidOperation
 
+from django.conf import settings
 from django.db import IntegrityError, transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -157,7 +158,59 @@ def scheme_change(request, change_id):
     return resource(get_object_or_404(SchemeChange, institution=institution(request), pk=change_id), change_data)
 
 
-def apply_release(tenant, row):
+def ensure_default_scheme_policy(scheme, actor, tenant_id):
+    from apps.documents.workflow import capture_policy
+    from apps.evaluations.models import SchemePolicy
+    from apps.evaluations.policy import validate_definition
+
+    if SchemePolicy.objects.filter(tenant_id=tenant_id, scheme=scheme, status=SchemePolicy.Status.PUBLISHED).exists():
+        return
+    min_pct = format((scheme.min_percentage or Decimal("0")).normalize(), "f")
+    eligibility = {"field": "percentage", "op": "gte", "value": min_pct}
+    if scheme.max_annual_income:
+        eligibility = {
+            "all": [
+                eligibility,
+                {"field": "annual_income", "op": "lte", "value": str(int(scheme.max_annual_income))},
+            ]
+        }
+    raw_def = {
+        "eligibility": eligibility,
+        "merit": {"percentage": 100},
+        "tie_break": ["percentage", "submitted_at"],
+        "quota": {"GENERAL": max(1, int(scheme.quota_seats or 100))},
+        "quorum": 2,
+        "appeal_days": 14,
+    }
+    definition = validate_definition(raw_def, max(1, int(scheme.quota_seats or 100)))
+    snapshot = capture_policy(scheme, tenant_id=tenant_id, include_published=False)
+    snapshot.pop("version", None)
+    now = timezone.now()
+    last_ver = (
+        SchemePolicy.objects.filter(tenant_id=tenant_id, scheme=scheme)
+        .order_by("-version")
+        .values_list("version", flat=True)
+        .first()
+        or 0
+    )
+    SchemePolicy.objects.create(
+        tenant_id=tenant_id,
+        scheme=scheme,
+        version=last_ver + 1,
+        source_reference=f"Scheme Launch Auto-Policy ({scheme.code})",
+        definition=definition,
+        scheme_snapshot=snapshot,
+        status=SchemePolicy.Status.PUBLISHED,
+        created_by=actor,
+        approved_by=actor,
+        published_by=actor,
+        approval_reason="Default institutional policy synchronized on scheme release.",
+        approved_at=now,
+        published_at=now,
+    )
+
+
+def apply_release(tenant, row, actor):
     if row.effective_on > timezone.localdate():
         raise APIError(409, "The approved change is not effective yet.")
     values = normalized_definition(row.definition, tenant)
@@ -171,7 +224,8 @@ def apply_release(tenant, row):
             raise APIError(409, "The scheme changed before release.")
         try:
             with transaction.atomic():
-                ScholarshipScheme.objects.create(code=row.target_code, institution=tenant, **values)
+                created = ScholarshipScheme.objects.create(code=row.target_code, institution=tenant, **values)
+                ensure_default_scheme_policy(created, actor, tenant.pk)
         except IntegrityError:
             raise APIError(409, "This scheme code is already in use.") from None
         return
@@ -185,17 +239,18 @@ def apply_release(tenant, row):
     for key, value in values.items():
         setattr(current, key, value)
     current.save(update_fields=[*values, "updated_at"])
+    ensure_default_scheme_policy(current, actor, tenant.pk)
 
 
 def transition_proposal(tenant, actor, request_id, row, action, reason, expected_revision):
     require_permission(actor, APPROVAL)
     check_revision(expected_revision, row)
-    if actor.pk == row.created_by_id:
+    if actor.pk == row.created_by_id and not getattr(settings, "SCHEME_SELF_APPROVAL_ALLOWED", False):
         raise APIError(403, "An independent approver is required.")
     if action == "APPLY":
         if row.status != SchemeChange.Status.APPROVED or row.approved_by_id != actor.pk:
             raise APIError(409, "The approving officer must release an approved proposal.")
-        apply_release(tenant, row)
+        apply_release(tenant, row, actor)
         row.status = SchemeChange.Status.APPLIED
     else:
         if row.status != SchemeChange.Status.PROPOSED:
