@@ -11,7 +11,7 @@ from apps.documents.workflow import (
     etag, event, notify_student, visible_applications,
 )
 from apps.evaluations.models import RankingEntry
-from apps.identity.authentication import require_roles
+from apps.identity.authentication import require_roles, require_verified_onboarding
 from apps.identity.models import Role
 from apps.schemes.models import ScholarshipScheme
 from certischolar.api import APIError, json_object, page, text_value
@@ -78,6 +78,7 @@ def committee_cases(request):
 @require_POST
 @require_roles(Role.COMMITTEE)
 def record_committee_vote(request, application_id):
+    require_verified_onboarding(request.portal_user, "Complete staff verification before recording committee votes.")
     payload = json_object(request, allowed={"decision", "remarks", "override_basis", "no_conflict"})
     decision = text_value(payload, "decision", 16, required=True).upper()
     remarks = text_value(payload, "remarks", 1000, required=True)

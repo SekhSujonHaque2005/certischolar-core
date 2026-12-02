@@ -178,9 +178,43 @@ def score_risk(payload: dict) -> dict:
     return {"riskScore": score, "riskLevel": level, "modelVersion": "deterministic-fallback-v1", "riskFactors": factors}
 
 
+RICH_LIST_TASKS = {
+    "profile_suggestions",
+    "application_tips",
+    "scheme_eligibility",
+    "scheme_audience",
+}
+
+
+def _clean_ai_text(raw: str, *, strip_markdown: bool = False) -> str:
+    text = re.sub(r"<think>.*?</think>", "", raw or "", flags=re.S).strip()
+    text = text.replace("\u2014", ": ").replace("\u2013", "-").strip()
+    if strip_markdown:
+        lines = []
+        for line in text.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            plain_line = re.sub(r"[*_`#]+", "", s).strip()
+            if re.fullmatch(r"(?:[A-Za-z0-9 &/'-]{1,40}(?:Profile|Bio|Summary|Overview|Program|Bio:|Program:|Title:))", plain_line, re.I):
+                continue
+            if re.match(r"^(?:Program|Profile|Subject|Title)\s*:\s*[^.]{0,80}$", plain_line, re.I):
+                continue
+            s = re.sub(r"^\s*#{1,6}\s+", "", s)
+            s = re.sub(r"^\*{1,2}(?:Bio|Summary|Profile|Program|Overview|Draft)\s*:?\*{0,2}\s*", "", s, flags=re.I)
+            s = re.sub(r"\*\*(.*?)\*\*", r"\1", s)
+            s = re.sub(r"__(.*?)__", r"\1", s)
+            s = re.sub(r"`([^`]+)`", r"\1", s)
+            if s.strip():
+                lines.append(s.strip())
+        text = "\n\n".join(lines).strip()
+    return text
+
+
 def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     """Draft institutional text via certischolar-ai Space -> Groq -> Gemini -> HF Router -> deterministic templates."""
     ctx = context or {}
+    strip_md = task not in RICH_LIST_TASKS
     base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
         try:
@@ -193,7 +227,9 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
             with urlrequest.urlopen(req, timeout=25) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 if isinstance(parsed, dict) and parsed.get("text"):
-                    return parsed
+                    parsed["text"] = _clean_ai_text(parsed["text"], strip_markdown=strip_md)
+                    if parsed["text"]:
+                        return parsed
         except Exception as exc:
             LOGGER.warning("ai_space_assist_fallback error=%s", type(exc).__name__)
 
@@ -203,7 +239,12 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     notes = str(ctx.get("notes") or ctx.get("context") or "")
     doc_label = str(ctx.get("documentLabel") or ctx.get("docLabel") or "")
     doc_extra = f" Document: {doc_label}." if doc_label else ""
-    sys_prompt = "Write formal, clear scholarship portal copy. Never use emojis, em-dashes, or <think> tags."
+    format_rule = (
+        "You may use **bold** emphasis and concise bullet items where helpful."
+        if not strip_md
+        else "Return ONLY the body sentences as plain text. Do NOT include any title, markdown (**bold**, #, backticks), or labels like Bio: or Program:."
+    )
+    sys_prompt = f"Write formal, clear scholarship portal copy. Never use emojis, em-dashes, or <think> tags. {format_rule}"
     usr_prompt = f"Task: {task}. Subject: {name}. Program: {title}.{doc_extra} Details: {notes}"
 
     if groq_key:
@@ -227,8 +268,7 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
                 with urlrequest.urlopen(req, timeout=25) as resp:
                     parsed = json.loads(resp.read().decode("utf-8"))
                     content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-                    raw = re.sub(r"<think>.*?</think>", "", content, flags=re.S)
-                    text = raw.strip().replace("\u2014", ": ").replace("\u2013", "-")
+                    text = _clean_ai_text(content, strip_markdown=strip_md)
                     if text:
                         return {"text": text, "provider": "groq", "model": model, "task": task}
             except Exception as exc:
@@ -251,7 +291,7 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
                 with urlrequest.urlopen(req, timeout=25) as resp:
                     parsed = json.loads(resp.read().decode("utf-8"))
                     parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                    text = " ".join(p.get("text", "") for p in parts if isinstance(p, dict)).strip().replace("\u2014", ": ").replace("\u2013", "-")
+                    text = _clean_ai_text(" ".join(p.get("text", "") for p in parts if isinstance(p, dict)), strip_markdown=strip_md)
                     if text:
                         return {"text": text, "provider": "gemini", "model": model, "task": task}
             except Exception as exc:
@@ -279,7 +319,7 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
             with urlrequest.urlopen(req, timeout=25) as resp:
                 parsed = json.loads(resp.read().decode("utf-8"))
                 content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-                text = content.strip().replace("\u2014", ": ").replace("\u2013", "-")
+                text = _clean_ai_text(content, strip_markdown=strip_md)
                 if text:
                     return {"text": text, "provider": "huggingface-router", "model": body["model"], "task": task}
         except Exception as exc:
@@ -288,4 +328,4 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     fallback = DEFAULT_DRAFT_TEMPLATES.get(task, "Draft prepared for institutional review.")
     if title := (ctx.get("schemeTitle") or ctx.get("title")):
         fallback = f"{fallback} ({title})"
-    return {"text": fallback, "provider": "deterministic-template", "model": "certischolar-template-v1", "task": task}
+    return {"text": _clean_ai_text(fallback, strip_markdown=strip_md), "provider": "deterministic-template", "model": "certischolar-template-v1", "task": task}

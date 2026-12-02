@@ -200,3 +200,57 @@ def test_ai_assist_never_raises_500_on_provider_failures(client, monkeypatch):
     assert res.status_code == 200
     assert res.json()["provider"] == "deterministic-template"
     assert res.json()["text"]
+
+
+@pytest.mark.django_db
+@override_settings(AUTH_JWT_SECRET=SECRET, OIDC_REQUIRED_ACR="cs-loa2", ONBOARDING_VERIFICATION_REQUIRED=True)
+def test_unverified_roles_blocked_before_operations(client):
+    call_command("seed_lpu_pilot", with_accounts=True, password="PilotSeed#2027Strong")
+    student = User.objects.get(email="student.pilot@certischolar.company")
+    reviewer = User.objects.get(email="reviewer.pilot@certischolar.company")
+    committee = User.objects.get(email="committee.pilot@certischolar.company")
+    agency = User.objects.get(email="agency.pilot@certischolar.company")
+    User.objects.filter(pk__in=[reviewer.pk, committee.pk]).update(last_oidc_acr="cs-loa2")
+    reviewer.refresh_from_db()
+    committee.refresh_from_db()
+    for u in (student, reviewer, committee, agency):
+        OnboardingVerification.objects.filter(user=u).update(
+            status=OnboardingVerification.Status.PENDING,
+            kyc_status=OnboardingVerification.KycStatus.UNVERIFIED,
+        )
+
+    res_student = client.post(
+        "/api/v1/applications/",
+        data=json.dumps({"scheme_code": "lpu-sports-grant-2027", "submit": False}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert res_student.status_code == 403
+    assert res_student.json()["code"] == "onboarding_verification_required"
+
+    res_rev = client.post(
+        "/api/v1/reviewer/cases/00000000-0000-0000-0000-000000000001/decision/",
+        data=json.dumps({"status": "COMMITTEE_REVIEW", "remarks": "Test"}),
+        content_type="application/json",
+        **_bearer(reviewer),
+    )
+    assert res_rev.status_code == 403
+    assert res_rev.json()["code"] == "onboarding_verification_required"
+
+    res_com = client.post(
+        "/api/v1/committee/cases/00000000-0000-0000-0000-000000000001/vote/",
+        data=json.dumps({"decision": "APPROVE", "remarks": "Test"}),
+        content_type="application/json",
+        **_bearer(committee),
+    )
+    assert res_com.status_code == 403
+    assert res_com.json()["code"] == "onboarding_verification_required"
+
+    png_header = b"\x89PNG\r\n\x1a\n" + b"\x00" * 64
+    res_banner = client.post(
+        "/api/v1/schemes/media/",
+        data={"file": SimpleUploadedFile("banner.png", png_header, content_type="image/png")},
+        **_bearer(agency),
+    )
+    assert res_banner.status_code == 403
+    assert res_banner.json()["code"] == "onboarding_verification_required"

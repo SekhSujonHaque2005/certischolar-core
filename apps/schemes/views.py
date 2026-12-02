@@ -9,8 +9,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from apps.identity.account_views import _sniff_image_mime
-from apps.identity.authentication import require_roles, resolve_portal_user
-from apps.identity.models import OnboardingVerification, Role, UserProfile
+from apps.identity.authentication import require_roles, require_verified_onboarding, resolve_portal_user
+from apps.identity.models import Role, UserProfile
 from certischolar.api import APIError, page, text_value
 
 from .demo import demonstration_schemes
@@ -171,14 +171,8 @@ def shortlist_item(request, code: str):
 def upload_scheme_media(request):
     """Upload PNG/JPEG/WebP banner image safely for institutional schemes or partner listings."""
     user = request.portal_user
-    if user.role == Role.AGENCY and getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
-        ob = OnboardingVerification.objects.filter(user=user).first()
-        if ob is not None and not ob.is_verified:
-            raise APIError(
-                403,
-                "Complete onboarding identity & CSR verification before uploading listing banners.",
-                code="onboarding_verification_required",
-            )
+    if user.role == Role.AGENCY:
+        require_verified_onboarding(user, "Complete onboarding identity & CSR verification before uploading listing banners.")
     if request.content_type != "multipart/form-data":
         raise APIError(415, "Content-Type must be multipart/form-data.")
     uploaded = request.FILES.get("file")

@@ -11,8 +11,8 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from apps.documents.workflow import command, complete_command, declared_values
-from apps.identity.authentication import require_roles
-from apps.identity.models import OnboardingVerification, Role
+from apps.identity.authentication import require_roles, require_verified_onboarding
+from apps.identity.models import Role
 from apps.institutions.operations import audit, date_value, institution, require_permission, require_revision, resource
 from apps.schemes.validators import (
     normalize_custom_steps, normalize_required_documents, normalize_string_list, validate_scheme_image_url,
@@ -142,22 +142,7 @@ def listing_row(request, opportunity_id, *, lock=False):
 
 
 def _require_owner_verified(user):
-    if not getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
-        return
-    onboarding = OnboardingVerification.objects.filter(user=user).first()
-    if onboarding is not None:
-        if not onboarding.is_verified:
-            raise APIError(
-                403,
-                "Complete onboarding identity & CSR trust verification before publishing listings.",
-                code="onboarding_verification_required",
-            )
-    elif not getattr(settings, "TESTING", False):
-        raise APIError(
-            403,
-            "Complete onboarding identity & CSR trust verification before publishing listings.",
-            code="onboarding_verification_required",
-        )
+    require_verified_onboarding(user, "Complete onboarding identity & CSR trust verification before publishing listings.")
 
 
 @csrf_exempt
@@ -201,6 +186,7 @@ def listing_versions(request, opportunity_id):
         return page(request, opp.versions.select_related("opportunity__agency"), private_data)
     if request.portal_user.role != Role.AGENCY:
         raise APIError(403, "Only the agency representative can propose new content.")
+    _require_owner_verified(request.portal_user)
     data = json_object(request, allowed=INPUT_FIELDS)
     with transaction.atomic():
         opp = listing_row(request, opportunity_id, lock=True)
@@ -262,6 +248,8 @@ def moderate(request, opp, row, action, risk):
 @require_POST
 @require_roles(Role.AGENCY, Role.ADMIN)
 def listing_transition(request, opportunity_id, version_id):
+    if request.portal_user.role == Role.AGENCY:
+        _require_owner_verified(request.portal_user)
     data = json_object(request, allowed={"action", "reason", "high_risk"})
     action = text_value(data, "action", 20, required=True)
     reason = text_value(data, "reason", 500, required=True)

@@ -152,3 +152,18 @@ def require_roles(*allowed_roles: str):
         return wrapped
 
     return decorator
+
+
+def require_verified_onboarding(user: User, message: str = "Complete profile and onboarding identity verification before performing this action.") -> None:
+    """Enforce verified OnboardingVerification before operational portal actions."""
+    if not getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
+        return
+    from certischolar.api import APIError
+    from .models import OnboardingVerification
+
+    onboarding = OnboardingVerification.objects.filter(user=user).first()
+    if onboarding is not None:
+        if not onboarding.is_verified:
+            raise APIError(403, message, code="onboarding_verification_required")
+    elif not getattr(settings, "TESTING", False):
+        raise APIError(403, message, code="onboarding_verification_required")

@@ -13,8 +13,8 @@ from django.views.decorators.http import require_GET, require_http_methods, requ
 
 from apps.evaluations.engine import evaluate_application
 from apps.evaluations.models import EvaluationRecord, RankingRun
-from apps.identity.authentication import require_roles
-from apps.identity.models import OnboardingVerification, Role, User
+from apps.identity.authentication import require_roles, require_verified_onboarding
+from apps.identity.models import Role, User
 from apps.institutions.operations import tenant_schemes
 from apps.schemes.models import ScholarshipScheme
 from apps.schemes.validators import validate_custom_responses
@@ -99,6 +99,7 @@ def applications_collection(request):
         return page(request, rows, lambda app: app.to_dict(include_documents=True, include_internal=user.role != Role.STUDENT))
     if user.role != Role.STUDENT:
         raise APIError(403, "Only students can create applications.")
+    require_verified_onboarding(user, "Complete profile verification under Verification before applying for a scholarship.")
 
     data = json_object(request, allowed=APPLICATION_FIELDS | {"scheme_code", "submit", "custom_responses"})
     code = text_value(data, "scheme_code", 64, required=True)
@@ -136,21 +137,7 @@ def applications_collection(request):
 def submit_locked(request, app):
     if app.status != ApplicationStatus.DRAFT:
         raise APIError(409, "Only a draft application can be submitted.")
-    if getattr(settings, "ONBOARDING_VERIFICATION_REQUIRED", True):
-        onboarding = OnboardingVerification.objects.filter(user=app.applicant).first()
-        if onboarding is not None:
-            if not onboarding.is_verified:
-                raise APIError(
-                    403,
-                    "Complete onboarding identity verification before submitting a scholarship application.",
-                    code="onboarding_verification_required",
-                )
-        elif not getattr(settings, "TESTING", False):
-            raise APIError(
-                403,
-                "Complete onboarding identity verification before submitting a scholarship application.",
-                code="onboarding_verification_required",
-            )
+    require_verified_onboarding(app.applicant, "Complete onboarding identity verification before submitting a scholarship application.")
     app.scheme = ScholarshipScheme.objects.select_for_update().get(pk=app.scheme_id)
     require_open_scheme(app.scheme)
     validate_custom_responses(app.scheme.custom_steps, app.custom_responses, require_fields=True)
@@ -302,6 +289,8 @@ def application_audit(request, application_id):
 @require_POST
 @require_roles(Role.STUDENT, Role.ADMIN)
 def upload_document(request):
+    if request.portal_user.role == Role.STUDENT:
+        require_verified_onboarding(request.portal_user, "Complete profile verification before uploading scholarship documents.")
     if request.content_type != "multipart/form-data":
         raise APIError(415, "Content-Type must be multipart/form-data.")
     application_id = uuid_value(request.POST.get("application_id"), "application_id")
@@ -443,6 +432,7 @@ def require_reviewable_document(request, app, document, *, require_version=False
 @require_POST
 @require_roles(Role.REVIEWER)
 def add_manual_field(request, document_id):
+    require_verified_onboarding(request.portal_user, "Complete staff verification before modifying extracted fields.")
     payload = json_object(request, allowed={"field_name", "value", "rationale", "page_number"})
     name = text_value(payload, "field_name", 80, required=True)
     value = text_value(payload, "value", 255, required=True)
@@ -467,6 +457,7 @@ def add_manual_field(request, document_id):
 @require_POST
 @require_roles(Role.REVIEWER)
 def correct_extracted_field(request, field_id):
+    require_verified_onboarding(request.portal_user, "Complete staff verification before correcting extracted fields.")
     payload = json_object(request, allowed={"corrected_value", "rationale"})
     value = text_value(payload, "corrected_value", 255, required=True)
     rationale = text_value(payload, "rationale", 1000, required=True)
@@ -507,6 +498,7 @@ def evidence_response(app, field, *, status=200):
 @require_POST
 @require_roles(Role.REVIEWER)
 def reviewer_case_decision(request, application_id):
+    require_verified_onboarding(request.portal_user, "Complete staff verification before recording verification decisions.")
     payload = json_object(request, allowed={"status", "remarks", "close_incomplete"})
     target = text_value(payload, "status", 32, required=True).upper()
     remarks = text_value(payload, "remarks", 1000, required=True)
