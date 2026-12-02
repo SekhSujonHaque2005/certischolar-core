@@ -28,7 +28,7 @@ from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
 from certischolar.api import is_database_text, uuid_value
 
-from .authentication import is_privileged_user, resolve_portal_user
+from .authentication import is_pilot_seed_account, is_privileged_user, resolve_portal_user
 from .models import (
     AuthAuditEvent, AuthProvider, EnrollmentConsent, OnboardingVerification,
     PasswordResetToken, RevokedGatewaySession, Role, User, UserProfile,
@@ -295,7 +295,7 @@ def verify_credentials(request):
         make_password(password)
 
     if not valid:
-        if user and user.is_active and user.has_usable_password() and not is_privileged_user(user):
+        if user and user.is_active and user.has_usable_password() and (not is_privileged_user(user) or is_pilot_seed_account(user)):
             if user.password_locked_until:
                 user.password_failed_attempts = 0
                 user.password_locked_until = None
@@ -315,7 +315,7 @@ def verify_credentials(request):
         )
         return JsonResponse({"error": "Invalid email/registration ID or password."}, status=401)
 
-    if is_privileged_user(user):
+    if is_privileged_user(user) and not is_pilot_seed_account(user):
         _audit(
             "LOGIN_FAILED",
             "denied",
@@ -392,23 +392,38 @@ def sync_oidc_user(request):
     now = timezone.now()
     with transaction.atomic():
         user = User.objects.select_for_update().filter(oidc_issuer=oidc_issuer, oidc_subject=subject).first()
-        if not user and User.objects.filter(email=email).exists():
-            _audit(
-                "OIDC_LINK_REQUIRED",
-                "denied",
-                email_attempted=email,
-                provider=AuthProvider.OIDC,
-                ip_address=ip,
-                user_agent=ua,
-                detail=f"Unlinked existing account matched email for issuer={oidc_issuer}. Explicit linking required.",
-            )
-            return JsonResponse(
-                {
-                    "error": "An existing account uses this email address and requires explicit SSO linking.",
-                    "link_required": True,
-                },
-                status=409,
-            )
+        autolinked = False
+        if not user:
+            existing = User.objects.select_for_update().filter(email=email).first()
+            if existing is not None:
+                can_autolink_pilot = (
+                    is_pilot_seed_account(existing)
+                    and not existing.oidc_subject
+                    and existing.tenant_id == tenant_id
+                    and (not is_privileged_user(existing) or (bool(settings.OIDC_REQUIRED_ACR) and oidc_acr == settings.OIDC_REQUIRED_ACR))
+                )
+                if not can_autolink_pilot:
+                    _audit(
+                        "OIDC_LINK_REQUIRED",
+                        "denied",
+                        email_attempted=email,
+                        provider=AuthProvider.OIDC,
+                        ip_address=ip,
+                        user_agent=ua,
+                        detail=f"Unlinked existing account matched email for issuer={oidc_issuer}. Explicit linking required.",
+                    )
+                    return JsonResponse(
+                        {
+                            "error": "An existing account uses this email address and requires explicit SSO linking.",
+                            "link_required": True,
+                        },
+                        status=409,
+                    )
+                user = existing
+                user.oidc_issuer = oidc_issuer
+                user.oidc_subject = subject
+                user.auth_provider = AuthProvider.HYBRID if user.has_usable_password() else AuthProvider.OIDC
+                autolinked = True
         if user:
             if user.tenant_id != tenant_id:
                 return JsonResponse({"error": "This external identity belongs to another institution."}, status=403)
@@ -434,6 +449,8 @@ def sync_oidc_user(request):
                 "last_oidc_auth_at",
                 "updated_at",
             ]
+            if autolinked:
+                update_fields.extend(["oidc_issuer", "oidc_subject", "auth_provider"])
             user.last_login = now
             user.last_login_ip = ip
             user.last_login_provider = AuthProvider.OIDC

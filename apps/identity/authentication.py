@@ -24,6 +24,19 @@ def is_privileged_user(user: User) -> bool:
     return bool(user.role in STAFF_ROLES or user.is_staff or user.is_superuser)
 
 
+def is_pilot_seed_account(user: User) -> bool:
+    """Return True for active seeded LPU pilot accounts (*.pilot@certischolar.company)."""
+    email = (user.email or "").strip().lower()
+    local, sep, domain = email.partition("@")
+    return bool(
+        sep
+        and domain == "certischolar.company"
+        and local.endswith(".pilot")
+        and user.tenant_id == "lpu-main"
+        and user.is_active
+    )
+
+
 def _b64url_encode(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
@@ -122,7 +135,7 @@ def resolve_portal_user(request) -> User | None:
     if not isinstance(sid, str) or not 0 < len(sid) <= 128 or RevokedGatewaySession.objects.filter(sid=sid).exists():
         return None
 
-    if is_privileged_user(user):
+    if is_privileged_user(user) and not is_pilot_seed_account(user):
         authenticated_at = claims.get("auth_time")
         if (
             not settings.OIDC_REQUIRED_ACR

@@ -375,3 +375,60 @@ def test_ensure_superuser_is_idempotent(monkeypatch):
 
     admin = User.objects.get(email="admin@certischolar.company")
     assert admin.is_superuser and admin.is_staff and admin.role == Role.ADMIN
+
+
+@pytest.mark.django_db
+@override_settings(
+    CORE_INTERNAL_SECRET="test-gateway-secret",
+    AUTH_JWT_SECRET="portal-jwt-test-secret",
+    OIDC_REQUIRED_ACR="cs-loa2",
+    OIDC_ISSUER="https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
+)
+def test_pilot_seed_staff_password_login_and_oidc_autolink(client):
+    pilot_reviewer = User.objects.create_user(
+        email="reviewer.pilot@certischolar.company",
+        full_name="Verification Officer (Pilot)",
+        role=Role.REVIEWER,
+        tenant_id="lpu-main",
+        is_staff=True,
+        email_verified=True,
+        password="PilotSeedPassword123",
+    )
+
+    pw_login = client.post(
+        "/internal/v1/auth/verify",
+        data=json.dumps({"identifier": "reviewer.pilot@certischolar.company", "password": "PilotSeedPassword123"}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert pw_login.status_code == 200
+    assert pw_login.json()["user"]["primary_role"] == Role.REVIEWER
+
+    portal_jwt = encode_hs256_jwt(pilot_reviewer, "portal-jwt-test-secret", sid="sid-pilot")
+    assert (
+        client.get("/api/v1/reviewer/cases/", HTTP_AUTHORIZATION=f"Bearer {portal_jwt}").status_code
+        == 200
+    )
+
+    # First OIDC sign-in for an unlinked pilot seed account links automatically when verified.
+    oidc_sync = client.post(
+        "/internal/v1/auth/oidc-sync",
+        data=json.dumps(
+            {
+                "sub": "auth0|pilot-rev-1",
+                "iss": "https://dev-vqhtmrytsmj51pfp.us.auth0.com/",
+                "email": "reviewer.pilot@certischolar.company",
+                "acr": "cs-loa2",
+                "groups": ["cs-student"],
+                "primary_role": "student",
+                "tenant_id": "lpu-main",
+            }
+        ),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert oidc_sync.status_code == 200
+    assert oidc_sync.json()["user"]["primary_role"] == Role.REVIEWER
+    pilot_reviewer.refresh_from_db()
+    assert pilot_reviewer.auth_provider == AuthProvider.HYBRID
+    assert pilot_reviewer.oidc_subject == "auth0|pilot-rev-1"
