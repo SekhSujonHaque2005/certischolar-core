@@ -25,6 +25,10 @@ from .state_machine import can_transition
 def _is_authorized_engine(request) -> bool:
     expected = settings.INTERNAL_ENGINE_SECRET
     if not expected or expected == settings.CORE_INTERNAL_SECRET:
+        import logging
+        logging.getLogger("certischolar.api").warning(
+            "Notify engine rejected: INTERNAL_ENGINE_SECRET must be set and distinct from CORE_INTERNAL_SECRET."
+        )
         return False
     provided = request.headers.get("X-Internal-Engine-Secret", "") or request.headers.get("X-Internal-Secret", "")
     return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))

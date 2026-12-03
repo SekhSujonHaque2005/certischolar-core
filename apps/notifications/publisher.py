@@ -1,6 +1,10 @@
-"""Transactional email template rendering and Redis Stream outbox publisher."""
+"""Transactional email template rendering, Redis Stream outbox publisher, and direct fallback."""
+import base64
 import html
+import json
 import logging
+import urllib.error
+import urllib.request
 from datetime import timedelta
 
 import redis
@@ -136,6 +140,190 @@ def publish_outbox_to_stream(outbox_id) -> bool:
         return False
 
 
+def _post_provider_json(url: str, payload: dict, headers: dict[str, str], *, timeout: int = 6) -> tuple[int, dict]:
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json", **headers},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read(65536).decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(1024).decode("utf-8", errors="replace")
+        raise RuntimeError(f"HTTP {exc.code}: {' '.join(raw.split())[:200]}") from exc
+
+
+def _hydrate_outbox_html(row: EmailOutbox) -> str | None:
+    body = row.context_json.get("html_body", "")
+    has_otp = "{{OTP_PLACEHOLDER}}" in body
+    has_reset = "{{RESET_LINK_PLACEHOLDER}}" in body
+    if not has_otp and not has_reset:
+        return body
+    if row.expires_at and timezone.now() > row.expires_at:
+        return None
+    secret = row.get_secret()
+    if not secret:
+        return None
+    escaped = html.escape(secret)
+    if has_otp:
+        body = body.replace("{{OTP_PLACEHOLDER}}", escaped)
+    if has_reset:
+        body = body.replace("{{RESET_LINK_PLACEHOLDER}}", escaped)
+    return body
+
+
+def _send_via_brevo(row: EmailOutbox, subject: str, html_body: str) -> str | None:
+    api_key = (getattr(settings, "BREVO_API_KEY", "") or "").strip()
+    if not api_key:
+        return None
+    base_url = (getattr(settings, "BREVO_BASE_URL", "") or "https://api.brevo.com/v3").strip().rstrip("/")
+    from_email = (getattr(settings, "BREVO_FROM_EMAIL", "") or "noreply@certischolar.company").strip()
+    from_name = (getattr(settings, "BREVO_FROM_NAME", "") or "CertiScholar").strip()
+    _, data = _post_provider_json(
+        f"{base_url}/smtp/email",
+        {
+            "sender": {"name": from_name, "email": from_email},
+            "to": [{"email": row.to_email}],
+            "subject": subject,
+            "htmlContent": html_body,
+            "headers": {"X-CertiScholar-Outbox-ID": str(row.id)},
+        },
+        {"api-key": api_key},
+    )
+    msg_id = str(data.get("messageId") or "").strip()
+    if not msg_id:
+        raise RuntimeError("brevo missing messageId receipt")
+    return msg_id
+
+
+def _send_via_mailjet(row: EmailOutbox, subject: str, html_body: str) -> str | None:
+    api_key = (getattr(settings, "MAILJET_API_KEY", "") or "").strip()
+    secret_key = (getattr(settings, "MAILJET_SECRET_KEY", "") or "").strip()
+    if not api_key or not secret_key:
+        return None
+    base_url = (getattr(settings, "MAILJET_BASE_URL", "") or "https://api.mailjet.com/v3.1").strip().rstrip("/")
+    from_email = (getattr(settings, "MAILJET_FROM_EMAIL", "") or "noreply@certischolar.company").strip()
+    from_name = (getattr(settings, "MAILJET_FROM_NAME", "") or "CertiScholar").strip()
+    auth = base64.b64encode(f"{api_key}:{secret_key}".encode("utf-8")).decode("ascii")
+    _, data = _post_provider_json(
+        f"{base_url}/send",
+        {
+            "Messages": [
+                {
+                    "From": {"Email": from_email, "Name": from_name},
+                    "To": [{"Email": row.to_email}],
+                    "Subject": subject,
+                    "HTMLPart": html_body,
+                    "CustomID": str(row.id),
+                }
+            ]
+        },
+        {"Authorization": f"Basic {auth}"},
+    )
+    messages = data.get("Messages") or []
+    if len(messages) != 1 or messages[0].get("Status") != "success":
+        raise RuntimeError("mailjet rejected message")
+    to_list = messages[0].get("To") or []
+    msg_id = str(to_list[0].get("MessageID") or "").strip() if to_list else ""
+    if not msg_id:
+        raise RuntimeError("mailjet missing MessageID receipt")
+    return msg_id
+
+
+def _send_via_resend(row: EmailOutbox, subject: str, html_body: str) -> str | None:
+    api_key = (getattr(settings, "RESEND_API_KEY", "") or "").strip()
+    if not api_key:
+        return None
+    base_url = (getattr(settings, "RESEND_BASE_URL", "") or "https://api.resend.com").strip().rstrip("/")
+    from_email = (getattr(settings, "RESEND_FROM_EMAIL", "") or "noreply@certischolar.company").strip()
+    from_name = (getattr(settings, "RESEND_FROM_NAME", "") or "CertiScholar").strip()
+    sender = f"{from_name} <{from_email}>" if from_name else from_email
+    _, data = _post_provider_json(
+        f"{base_url}/emails",
+        {"from": sender, "to": [row.to_email], "subject": subject, "html": html_body},
+        {"Authorization": f"Bearer {api_key}", "Idempotency-Key": str(row.id)},
+    )
+    msg_id = str(data.get("id") or "").strip()
+    if not msg_id:
+        raise RuntimeError("resend missing id receipt")
+    return msg_id
+
+
+def dispatch_direct_email(outbox_id) -> bool:
+    """Fallback transactional waterfall directly from Core when Redis/Notify is unavailable."""
+    with transaction.atomic():
+        row = EmailOutbox.objects.select_for_update().filter(id=outbox_id).first()
+        if not row or row.is_terminal():
+            return False
+        subject = (row.context_json.get("subject") or "").strip()
+        html_body = _hydrate_outbox_html(row)
+        if not subject or not html_body:
+            return False
+
+        last_error = ""
+        for provider_name, sender in (
+            ("brevo", _send_via_brevo),
+            ("mailjet", _send_via_mailjet),
+            ("resend", _send_via_resend),
+        ):
+            try:
+                msg_id = sender(row, subject, html_body)
+            except Exception as exc:
+                last_error = f"{provider_name}: {exc}"
+                logger.warning("Direct Core %s dispatch failed for outbox %s: %s", provider_name, outbox_id, exc)
+                continue
+            if not msg_id:
+                continue
+            now = timezone.now()
+            row.status = EmailOutbox.STATUS_ACCEPTED
+            row.provider_name = provider_name
+            row.provider_message_id = msg_id
+            row.failure_reason = ""
+            row.attempt_count = row.attempt_count + 1
+            row.accepted_at = now
+            row.encrypted_secret = None
+            row.save(
+                update_fields=[
+                    "status", "provider_name", "provider_message_id",
+                    "failure_reason", "attempt_count", "accepted_at", "encrypted_secret", "updated_at",
+                ]
+            )
+            return True
+
+        if last_error:
+            row.failure_reason = last_error[:1000]
+            row.save(update_fields=["failure_reason", "updated_at"])
+        return False
+
+
+def _wake_notify_service() -> None:
+    base_url = (getattr(settings, "NOTIFY_SERVICE_URL", "") or "").strip().rstrip("/")
+    if not base_url:
+        return
+    try:
+        req = urllib.request.Request(f"{base_url}/healthz", method="GET")
+        with urllib.request.urlopen(req, timeout=4):
+            pass
+    except Exception as exc:
+        logger.debug("Could not wake Notify service at %s: %s", base_url, exc)
+
+
+def dispatch_outbox(outbox_id) -> bool:
+    """Deliver critical emails directly if configured, otherwise publish to Notify stream + wake ping."""
+    row = EmailOutbox.objects.filter(id=outbox_id).only("priority").first()
+    if row and row.priority == EmailOutbox.PRIORITY_CRITICAL and getattr(settings, "NOTIFY_DIRECT_CRITICAL_EMAIL", False):
+        if dispatch_direct_email(outbox_id):
+            return True
+    if publish_outbox_to_stream(outbox_id):
+        _wake_notify_service()
+        return True
+    return dispatch_direct_email(outbox_id)
+
+
 def queue_email_notification(
     *,
     to_email: str,
@@ -174,7 +362,7 @@ def queue_email_notification(
         row.set_secret(secret)
     row.save()
 
-    transaction.on_commit(lambda oid=row.id: publish_outbox_to_stream(oid))
+    transaction.on_commit(lambda oid=row.id: dispatch_outbox(oid))
     return row
 
 
@@ -220,6 +408,8 @@ def replay_pending_outbox(*, batch_size: int = 50, stale_minutes: int = 2) -> di
     for row in candidates:
         checked += 1
         if publish_outbox_to_stream(row.id):
+            republished += 1
+        elif dispatch_direct_email(row.id):
             republished += 1
 
     return {"checked": checked, "republished": republished, "expired": expired_count}

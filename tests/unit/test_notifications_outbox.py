@@ -206,3 +206,43 @@ def test_outbox_replay_expires_overdue_and_republishes_pending(client, monkeypat
     overdue.refresh_from_db()
     assert overdue.status == EmailOutbox.STATUS_FAILED
     assert overdue.encrypted_secret is None
+
+
+@pytest.mark.django_db
+@override_settings(
+    BREVO_API_KEY="brevo-test-key",
+    RESEND_API_KEY="resend-test-key",
+    RESEND_FROM_EMAIL="noreply@certischolar.company",
+    NOTIFY_DIRECT_CRITICAL_EMAIL=True,
+)
+def test_direct_core_waterfall_hydrates_otp_and_falls_back_on_brevo_error(monkeypatch):
+    from apps.notifications.publisher import dispatch_outbox
+
+    sent_calls = []
+
+    def fake_post(url, payload, headers, *, timeout=6):
+        sent_calls.append((url, payload, headers))
+        if "brevo" in url:
+            raise RuntimeError("HTTP 400: sender not verified")
+        return 200, {"id": "re_direct_123"}
+
+    monkeypatch.setattr("apps.notifications.publisher._post_provider_json", fake_post)
+
+    row = queue_email_notification(
+        to_email="student@lpu.in",
+        template_name="password_reset",
+        recipient_name="Asha",
+        priority=EmailOutbox.PRIORITY_CRITICAL,
+        secret="654321",
+        ttl_minutes=10,
+    )
+    assert dispatch_outbox(row.id) is True
+
+    row.refresh_from_db()
+    assert row.status == EmailOutbox.STATUS_ACCEPTED
+    assert row.provider_name == "resend"
+    assert row.provider_message_id == "re_direct_123"
+    assert row.encrypted_secret is None
+    assert len(sent_calls) == 2
+    assert "654321" in sent_calls[1][1]["html"]
+    assert "{{OTP_PLACEHOLDER}}" not in sent_calls[1][1]["html"]
