@@ -52,6 +52,42 @@ def _hash_code(code: str) -> str:
     return hashlib.sha256(code.strip().encode("utf-8")).hexdigest()
 
 
+def _find_user_by_identifier(identifier: str, *, for_update: bool = False, active_only: bool = True) -> User | None:
+    ident = (identifier or "").strip()
+    if not ident:
+        return None
+    qs = User.objects.select_for_update() if for_update else User.objects
+    if active_only:
+        qs = qs.filter(is_active=True)
+    user = qs.filter(Q(email=ident.lower()) | Q(reg_id=ident.upper())).first()
+    if user is not None or "@" in ident:
+        return user
+
+    target = ident.upper()
+    matched_ids = []
+    onboarding_rows = OnboardingVerification.objects.filter(
+        user__is_active=True, user__reg_id__isnull=True
+    ).values_list("user_id", "declared_data", "ocr_summary")
+    for uid, declared, ocr_summary in onboarding_rows:
+        declared = declared if isinstance(declared, dict) else {}
+        ocr = ocr_summary if isinstance(ocr_summary, dict) else {}
+        extracted = (ocr.get("aiVerification") or {}).get("extractedFields") or {}
+        candidates = (
+            declared.get("regId"),
+            declared.get("registrationId"),
+            extracted.get("regId"),
+            extracted.get("registrationId"),
+        )
+        if any(isinstance(val, str) and val.strip().upper() == target for val in candidates):
+            matched_ids.append(uid)
+            if len(matched_ids) > 1:
+                return None
+    if len(matched_ids) != 1:
+        return None
+    fallback_qs = User.objects.select_for_update() if for_update else User.objects
+    return fallback_qs.filter(pk=matched_ids[0], is_active=True).first()
+
+
 def _audit(
     event_type: str,
     outcome: str,
@@ -278,8 +314,7 @@ def verify_credentials(request):
         return JsonResponse({"error": "Identifier and password are required."}, status=400)
 
     normalized_email = identifier.lower()
-    normalized_reg = identifier.upper()
-    user = User.objects.select_for_update().filter(Q(email=normalized_email) | Q(reg_id=normalized_reg)).first()
+    user = _find_user_by_identifier(identifier, for_update=True, active_only=False)
     now = timezone.now()
     if user and user.password_locked_until and user.password_locked_until > now:
         return JsonResponse(
@@ -674,10 +709,7 @@ def request_password_reset(request):
     if not identifier:
         return JsonResponse({"error": "Email or registration ID is required."}, status=400)
 
-    user = User.objects.select_for_update().filter(
-        Q(email=identifier.lower()) | Q(reg_id=identifier.upper()),
-        is_active=True,
-    ).first()
+    user = _find_user_by_identifier(identifier, for_update=True, active_only=True)
     if not user:
         _audit(
             "PASSWORD_RESET_REQUEST",
@@ -759,10 +791,7 @@ def confirm_password_reset(request):
 
     email = identifier.lower()
     with transaction.atomic():
-        user = User.objects.select_for_update().filter(
-            Q(email=email) | Q(reg_id=identifier.upper()),
-            is_active=True,
-        ).first()
+        user = _find_user_by_identifier(identifier, for_update=True, active_only=True)
         if user and is_privileged_user(user):
             _audit(
                 "PASSWORD_RESET_CONFIRM",

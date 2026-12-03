@@ -8,7 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
-from django.db import transaction
+from django.db import IntegrityError, transaction
 from django.http import HttpResponse, JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -109,19 +109,27 @@ def account_profile(request):
         return JsonResponse(profile_payload(user))
 
     allowed = {
-        "fullName", "phone", "city", "state", "bio", "department",
+        "fullName", "regId", "phone", "city", "state", "bio", "department",
         "educationLevel", "categoryCode", "gender",
         "defaultPercentage", "defaultAnnualIncome", "designation", "organisationName",
     }
     data = json_object(request, allowed=allowed)
-    with transaction.atomic():
-        profile = UserProfile.objects.select_for_update().filter(user=user).first() or ensure_profile(user)
-        user_fields = []
-        if "fullName" in data:
-            full_name = text_value(data, "fullName", 160, required=True)
-            if full_name != user.full_name:
-                user.full_name = full_name
-                user_fields.append("full_name")
+    try:
+        with transaction.atomic():
+            profile = UserProfile.objects.select_for_update().filter(user=user).first() or ensure_profile(user)
+            user_fields = []
+            if "fullName" in data:
+                full_name = text_value(data, "fullName", 160, required=True)
+                if full_name != user.full_name:
+                    user.full_name = full_name
+                    user_fields.append("full_name")
+            if "regId" in data and user.role == Role.STUDENT:
+                reg_val = text_value(data, "regId", 32, required=False).upper() or None
+                if reg_val != user.reg_id:
+                    if reg_val and User.objects.filter(reg_id=reg_val).exclude(pk=user.pk).exists():
+                        raise APIError(409, "That registration number is already linked to another account.")
+                    user.reg_id = reg_val
+                    user_fields.append("reg_id")
 
         text_map = {
             "phone": ("phone", 32),
@@ -175,6 +183,8 @@ def account_profile(request):
             user.save(update_fields=[*user_fields, "updated_at"])
         if profile_fields:
             profile.save(update_fields=[*profile_fields, "updated_at"])
+    except IntegrityError:
+        raise APIError(409, "That registration number is already linked to another account.") from None
 
     return JsonResponse(profile_payload(user))
 
@@ -393,7 +403,17 @@ def account_onboarding(request):
         onboarding.submitted_at = now
         onboarding.save()
 
-        # Sync declared convenience attributes back onto profile if supplied
+        # Sync declared convenience attributes back onto profile and unverified student reg_id
+        candidate_reg = str(declared_ctx.get("regId") or extracted.get("registrationId") or "").strip().upper()
+        if (
+            user.role == Role.STUDENT
+            and candidate_reg
+            and not user.reg_id
+            and len(candidate_reg) <= 32
+            and not User.objects.filter(reg_id=candidate_reg).exclude(pk=user.pk).exists()
+        ):
+            user.reg_id = candidate_reg
+            user.save(update_fields=["reg_id", "updated_at"])
         p_updates = []
         if declared_ctx.get("department") and not profile.department:
             profile.department = str(declared_ctx["department"])[:120]

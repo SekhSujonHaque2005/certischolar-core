@@ -432,3 +432,58 @@ def test_pilot_seed_staff_password_login_and_oidc_autolink(client):
     pilot_reviewer.refresh_from_db()
     assert pilot_reviewer.auth_provider == AuthProvider.HYBRID
     assert pilot_reviewer.oidc_subject == "auth0|pilot-rev-1"
+
+
+@pytest.mark.django_db
+@override_settings(CORE_INTERNAL_SECRET="test-gateway-secret", AUTH_JWT_SECRET="portal-jwt-test-secret")
+def test_password_reset_by_reg_id_works_before_admin_verification_and_from_onboarding(client):
+    from apps.identity.models import OnboardingVerification
+
+    # Case 1: Student has regId only in unverified OnboardingVerification (SSO user before admin approval)
+    sso_student = User.objects.create_user(
+        email="sso-unverified@lpu.in",
+        full_name="SSO Student",
+        role=Role.STUDENT,
+        password=None,
+    )
+    OnboardingVerification.objects.create(
+        user=sso_student,
+        status=OnboardingVerification.Status.UNDER_REVIEW,
+        kyc_status=OnboardingVerification.KycStatus.IN_REVIEW,
+        declared_data={"fullName": "SSO Student", "regId": "12309988"},
+        ocr_summary={"aiVerification": {"extractedFields": {"registrationId": "12309988"}}},
+    )
+
+    req = client.post(
+        "/internal/v1/auth/password-reset/request",
+        data=json.dumps({"identifier": "12309988"}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert req.status_code == 200
+    assert req.json()["issued"] is True
+    outbox = EmailOutbox.objects.get(id=req.json()["outbox_id"])
+    assert outbox.to_email == "sso-unverified@lpu.in"
+    code = outbox.get_secret()
+
+    confirm = client.post(
+        "/internal/v1/auth/password-reset/confirm",
+        data=json.dumps({"identifier": "12309988", "code": code, "new_password": "NewStudentPass123"}),
+        content_type="application/json",
+        **INTERNAL_HEADERS,
+    )
+    assert confirm.status_code == 200
+    assert confirm.json()["reset"] is True
+
+    # Case 2: Updating Profile regId works before admin verification
+    sso_student.refresh_from_db()
+    token = encode_hs256_jwt(sso_student, "portal-jwt-test-secret")
+    patch = client.patch(
+        "/api/v1/account/profile/",
+        data=json.dumps({"fullName": "SSO Student", "regId": "12309989"}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {token}",
+    )
+    assert patch.status_code == 200
+    sso_student.refresh_from_db()
+    assert sso_student.reg_id == "12309989"
