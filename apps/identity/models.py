@@ -305,12 +305,22 @@ class OnboardingVerification(models.Model):
     def is_verified(self) -> bool:
         return self.status == self.Status.VERIFIED and self.kyc_status == self.KycStatus.APPROVED
 
+    @property
+    def can_upload(self) -> bool:
+        if self.is_verified:
+            return False
+        if self.status == self.Status.PENDING and not self.file_bytes:
+            return True
+        return self.kyc_status == self.KycStatus.ACTION_REQUIRED
+
     def to_summary(self, *, include_ocr: bool = True) -> dict:
         data = {
             "userId": str(self.user_id),
             "status": self.status,
             "kycStatus": self.kyc_status,
             "isVerified": self.is_verified,
+            "canUpload": self.can_upload,
+            "reuploadAllowed": self.kyc_status == self.KycStatus.ACTION_REQUIRED,
             "documentType": self.document_type,
             "fileName": self.file_name,
             "mimeType": self.mime_type,

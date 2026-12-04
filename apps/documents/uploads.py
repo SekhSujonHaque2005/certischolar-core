@@ -14,7 +14,7 @@ from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
-from apps.identity.authentication import require_roles
+from apps.identity.authentication import require_roles, require_verified_onboarding
 from apps.identity.models import Role
 from apps.institutions.models import LegalHold
 from certischolar.api import APIError, json_object, page, text_value
@@ -68,6 +68,7 @@ def require_open(app, upload=None):
 @require_POST
 @require_roles(Role.STUDENT)
 def begin_upload(request, application_id):
+    require_verified_onboarding(request.portal_user, "Complete onboarding verification before uploading application documents.")
     data = json_object(request, allowed={"doc_type", "file_name", "mime_type", "size", "sha256"})
     doc_type = text_value(data, "doc_type", 32, required=True)
     mime_type = text_value(data, "mime_type", 100, required=True)
@@ -157,6 +158,7 @@ def put_chunk(request, application_id, upload_id, offset):
 @require_POST
 @require_roles(Role.STUDENT)
 def finalize_upload(request, application_id, upload_id):
+    require_verified_onboarding(request.portal_user, "Complete onboarding verification before uploading application documents.")
     json_object(request, allowed=set(), empty=True)
     with transaction.atomic():
         app = accessible_application(request, application_id, lock=True)

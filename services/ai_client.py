@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
 import re
@@ -93,48 +95,251 @@ def analyze_document_remote(
             headers={**_headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"},
             method="POST",
         )
-        with urlrequest.urlopen(req, timeout=35) as resp:
+        with urlrequest.urlopen(req, timeout=45) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception as exc:
         LOGGER.warning("ai_space_ocr_fallback error=%s", type(exc).__name__)
         return None
 
 
-def local_onboarding_ocr_fallback(data: bytes, mime_type: str) -> dict:
-    """Fast local extraction fallback when certischolar-ai Space URL is offline/unconfigured."""
+def _to_float(val) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        return float(val)
+    cleaned = re.sub(r"[^0-9.]", "", str(val).replace(",", ""))
+    if not cleaned:
+        return None
+    try:
+        return float(cleaned)
+    except ValueError:
+        return None
+
+
+def _norm_token(val: object) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(val or "").lower())
+
+
+def _check_local_consistency(extracted: dict, declared: dict) -> str:
+    if not extracted or not declared:
+        return "NEEDS_REVIEW"
+    mismatches = 0
+    checks = 0
+    ext_pct = _to_float(extracted.get("percentage"))
+    dec_pct = _to_float(declared.get("percentage"))
+    if ext_pct is not None and dec_pct is not None:
+        checks += 1
+        if abs(ext_pct - dec_pct) > 2.5:
+            mismatches += 1
+    ext_inc = _to_float(extracted.get("annualIncome"))
+    dec_inc = _to_float(declared.get("annualIncome"))
+    if ext_inc is not None and dec_inc is not None:
+        checks += 1
+        if abs(ext_inc - dec_inc) > 25000:
+            mismatches += 1
+    ext_reg = _norm_token(extracted.get("registrationId"))
+    dec_reg = _norm_token(declared.get("regId") or declared.get("registrationId"))
+    if ext_reg and dec_reg:
+        checks += 1
+        if ext_reg != dec_reg:
+            mismatches += 1
+    ext_name = _norm_token(extracted.get("fullName"))
+    dec_name = _norm_token(declared.get("fullName"))
+    if ext_name and dec_name:
+        checks += 1
+        if ext_name not in dec_name and dec_name not in ext_name:
+            mismatches += 1
+    if mismatches:
+        return "MISMATCH_DETECTED"
+    return "CONSISTENT" if checks else "NEEDS_REVIEW"
+
+
+def _direct_vision_ocr(
+    data: bytes,
+    *,
+    mime_type: str,
+    doc_type: str,
+    declared_profile: dict,
+    fallback_fields: dict,
+) -> dict | None:
+    """Call Gemini or HF Vision directly from Core when certischolar-ai Space is unavailable."""
+    gemini_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
+    prompt = (
+        f"Inspect this institutional scholarship document ({doc_type}). Declared profile: {json.dumps(declared_profile)}. "
+        "Return strict JSON only with keys: fullName, registrationId, institution, percentage, cgpa, annualIncome, "
+        "certificateNo, issuingAuthority, ifscCode, admissionProgram, readabilityScore (0.0-1.0), notes."
+    )
+    encoded = base64.b64encode(data).decode("ascii")
+    if gemini_key and mime_type in {"image/png", "image/jpeg", "image/webp", "application/pdf"}:
+        for model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+            try:
+                _, parsed = _post_json(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}",
+                    {
+                        "contents": [{"role": "user", "parts": [{"text": prompt}, {"inlineData": {"mimeType": mime_type, "data": encoded}}]}],
+                        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 420, "temperature": 0.1},
+                    },
+                    {},
+                    timeout=25,
+                )
+                parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
+                vision_fields = json.loads(re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip())
+                merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A")}}
+                for num_key in ("percentage", "cgpa", "annualIncome"):
+                    if num_key in merged and not isinstance(merged[num_key], (int, float)):
+                        conv = _to_float(merged[num_key])
+                        if conv is not None:
+                            merged[num_key] = int(conv) if num_key == "annualIncome" else conv
+                readability = _to_float(merged.pop("readabilityScore", None))
+                rich_count = sum(1 for k in ("fullName", "registrationId", "percentage", "annualIncome", "institution", "certificateNo") if merged.get(k))
+                conf = round(max(0.25, min(0.96, readability if readability is not None else (0.58 + 0.08 * min(4, rich_count)))), 4)
+                return {
+                    "pages": [{"page": 1, "engine": "gemini-vision-direct", "language": "eng", "text": str(merged.get("notes") or ""), "confidence": conf, "lines": []}],
+                    "reason": "",
+                    "rawText": str(merged.get("notes") or ""),
+                    "aggregateConfidence": conf,
+                    "enginesUsed": ["gemini-vision-direct"],
+                    "credential": {"status": "REVIEW_REQUIRED", "reason": "VISION_DIRECT"},
+                    "aiVerification": {
+                        "provider": "gemini-vision-direct",
+                        "model": model,
+                        "extractedFields": merged,
+                        "summary": str(merged.get("notes") or "Gemini Vision AI extracted structured document fields."),
+                        "consistencyStatus": _check_local_consistency(merged, declared_profile),
+                    },
+                }
+            except Exception as exc:
+                LOGGER.warning("core_direct_gemini_vision_failed model=%s error=%s", model, type(exc).__name__)
+
+    hf_token = (getattr(settings, "HF_API_TOKEN", "") or "").strip()
+    if hf_token and mime_type in {"image/png", "image/jpeg", "image/webp"}:
+        try:
+            _, parsed = _post_json(
+                HF_API_URL,
+                {
+                    "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+                    "messages": [
+                        {"role": "system", "content": "Inspect scholarship documents. Output strict JSON only."},
+                        {"role": "user", "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{encoded}"}},
+                        ]},
+                    ],
+                    "max_tokens": 380,
+                    "temperature": 0.1,
+                },
+                {"Authorization": f"Bearer {hf_token}"},
+                timeout=25,
+            )
+            content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+            vision_fields = json.loads(re.sub(r"^```(?:json)?|```$", "", content, flags=re.M).strip())
+            merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A")}}
+            readability = _to_float(merged.pop("readabilityScore", None))
+            rich_count = sum(1 for k in ("fullName", "registrationId", "percentage", "annualIncome", "institution", "certificateNo") if merged.get(k))
+            conf = round(max(0.25, min(0.95, readability if readability is not None else (0.55 + 0.08 * min(4, rich_count)))), 4)
+            return {
+                "pages": [{"page": 1, "engine": "hf-vision-direct", "language": "eng", "text": str(merged.get("notes") or ""), "confidence": conf, "lines": []}],
+                "reason": "",
+                "rawText": str(merged.get("notes") or ""),
+                "aggregateConfidence": conf,
+                "enginesUsed": ["hf-vision-direct"],
+                "credential": {"status": "REVIEW_REQUIRED", "reason": "VISION_DIRECT"},
+                "aiVerification": {
+                    "provider": "huggingface-vision-direct",
+                    "model": "Qwen/Qwen2.5-VL-7B-Instruct",
+                    "extractedFields": merged,
+                    "summary": str(merged.get("notes") or "Vision AI verified structured document fields."),
+                    "consistencyStatus": _check_local_consistency(merged, declared_profile),
+                },
+            }
+        except Exception as exc:
+            LOGGER.warning("core_direct_hf_vision_failed error=%s", type(exc).__name__)
+    return None
+
+
+def _post_json(url: str, payload: dict, headers: dict[str, str], *, timeout: int = 20) -> tuple[int, dict]:
+    req = urlrequest.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "CertiScholar-Core/1.0", **headers},
+        method="POST",
+    )
+    with urlrequest.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return resp.status, json.loads(raw) if raw else {}
+
+
+def local_onboarding_ocr_fallback(
+    data: bytes,
+    mime_type: str,
+    *,
+    doc_type: str = "GENERIC",
+    declared_profile: dict | None = None,
+) -> dict:
+    """Direct Vision AI + honest structural fallback when certischolar-ai Space is offline/unconfigured."""
     text = ""
+    extracted: dict[str, object] = {}
     if mime_type == "application/pdf":
         raw = data.decode("latin-1", errors="ignore")
         chunks = re.findall(r"[A-Za-z0-9.,:%/@()\- ]{6,}", raw)
         text = "\n".join(chunks[:60])[:3000]
+        if match := re.search(r"\bpercentage\s*[:=]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*%", text, re.I):
+            extracted["percentage"] = float(match.group(1))
+        if match := re.search(r"\b(?:annual income|income)\s*[:=]?\s*(\d[\d,]{2,12})", text, re.I):
+            extracted["annualIncome"] = int(match.group(1).replace(",", ""))
+        if match := re.search(r"\b(?:reg(?:istration)?\s*(?:id|no)|roll\s*no)\s*[:=#]?\s*([A-Z0-9/-]{5,24})", text, re.I):
+            extracted["registrationId"] = match.group(1)
+        if match := re.search(r"\b(?:name|applicant|student)\s*[:=]\s*([A-Za-z][A-Za-z .]{2,60})", text, re.I):
+            extracted["fullName"] = match.group(1).strip().splitlines()[0]
+
+    declared = declared_profile or {}
+    if vision := _direct_vision_ocr(data, mime_type=mime_type, doc_type=doc_type, declared_profile=declared, fallback_fields=extracted):
+        return vision
+
+    if mime_type == "application/pdf":
+        conf = round(min(0.86, 0.34 + 0.11 * len(extracted) + min(0.18, len(text) / 1600.0)), 4) if text else 0.28
+        summary = (
+            "PDF text parsed locally via Core fallback; ready for Admin verification."
+            if extracted
+            else "PDF has minimal selectable text and OCR Space is offline; queued for Admin inspection."
+        )
     else:
-        text = "Image document uploaded for manual & AI verification."
-    extracted = {}
-    if match := re.search(r"\bpercentage\s*[:=]?\s*(\d{1,3}(?:\.\d{1,2})?)\s*%", text, re.I):
-        extracted["percentage"] = float(match.group(1))
-    if match := re.search(r"\b(?:annual income|income)\s*[:=]?\s*(\d[\d,]{2,12})", text, re.I):
-        extracted["annualIncome"] = int(match.group(1).replace(",", ""))
-    if match := re.search(r"\b(?:reg(?:istration)?\s*(?:id|no)|roll\s*no)\s*[:=#]?\s*([A-Z0-9/-]{5,24})", text, re.I):
-        extracted["registrationId"] = match.group(1)
+        width = height = 0
+        try:
+            from PIL import Image
+            with Image.open(io.BytesIO(data)) as img:
+                width, height = img.size
+        except Exception:
+            pass
+        if width and height:
+            area_score = min(0.24, (min(width, 1600) * min(height, 1200)) / 3_500_000.0)
+            conf = round(0.22 + area_score if width >= 300 and height >= 200 else 0.18, 4)
+            summary = f"OCR Space offline; image structural check ({width}x{height}px) queued for Admin inspection."
+        else:
+            conf = 0.25
+            summary = "OCR Space offline; image queued for Admin visual inspection."
+        text = summary
+
     return {
-        "pages": [{"page": 1, "engine": "local-fallback", "language": "eng", "text": text, "confidence": 0.78, "lines": []}],
+        "pages": [{"page": 1, "engine": "local-fallback", "language": "eng", "text": text, "confidence": conf, "lines": []}],
         "reason": "",
         "rawText": text,
-        "aggregateConfidence": 0.78 if text else 0.4,
+        "aggregateConfidence": conf,
         "enginesUsed": ["local-fallback"],
         "credential": {"status": "REVIEW_REQUIRED", "reason": "REMOTE_SPACE_OFFLINE" if mime_type == "application/pdf" else "IMAGE_NEEDS_SOURCE_CHECK"},
         "aiVerification": {
             "provider": "local-fallback",
-            "model": "regex-v1",
+            "model": "structural-v2",
             "extractedFields": extracted,
-            "summary": "Document metadata parsed locally; ready for Admin visual inspection.",
-            "consistencyStatus": "NEEDS_REVIEW",
+            "summary": summary,
+            "consistencyStatus": _check_local_consistency(extracted, declared),
         },
     }
 
 
 def score_risk(payload: dict) -> dict:
-    """Call certischolar-ai /api/risk-score, or fall back to calibrated deterministic scoring."""
+    """Call certischolar-ai /api/risk-score, or fall back to calibrated dynamic scoring."""
     base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
         try:
@@ -149,7 +354,9 @@ def score_risk(payload: dict) -> dict:
         except Exception as exc:
             LOGGER.warning("ai_space_risk_fallback error=%s", type(exc).__name__)
 
-    score = 8
+    conf = float(payload.get("ocr_confidence") if payload.get("ocr_confidence") is not None else 0.9)
+    signed = bool(payload.get("has_digital_signature"))
+    score = 3 if signed and conf >= 0.85 else max(4, round((1.0 - min(0.95, conf)) * 32))
     factors = []
     pct_c = payload.get("claimed_percentage")
     pct_o = payload.get("ocr_percentage")
@@ -167,15 +374,29 @@ def score_risk(payload: dict) -> dict:
     if payload.get("doc_type_mismatch"):
         score += 24
         factors.append({"code": "DOCUMENT_TYPE_MISMATCH", "label": "Document classification mismatch", "impact": "HIGH"})
-    conf = float(payload.get("ocr_confidence") if payload.get("ocr_confidence") is not None else 0.9)
+    if float(payload.get("onboarding_profile_delta") or 0.0) >= 0.4:
+        score += 14
+        factors.append({"code": "ONBOARDING_PROFILE_DELTA", "label": "Declared onboarding details diverge from ID document", "impact": "MEDIUM"})
+    velocity = int(payload.get("submission_velocity_24h") or 0)
+    if velocity >= 3:
+        score += 14
+        factors.append({"code": "HIGH_SUBMISSION_VELOCITY", "label": f"{velocity} submissions within 24 hours", "impact": "MEDIUM"})
+    prior_rej = int(payload.get("prior_rejections") or 0)
+    if prior_rej >= 1:
+        score += min(24, 12 * prior_rej)
+        factors.append({"code": "PRIOR_REJECTIONS", "label": f"{prior_rej} prior verification rejection(s)", "impact": "MEDIUM"})
     if conf < 0.72:
-        score += 18
+        score += max(10, round((0.75 - conf) * 35))
         factors.append({"code": "LOW_OCR_CONFIDENCE", "label": f"Low OCR confidence ({conf:.2f})", "impact": "MEDIUM"})
-    score = max(0, min(100, score))
+    age_hours = float(payload.get("account_age_hours") if payload.get("account_age_hours") is not None else 720.0)
+    if age_hours < 24 and not signed:
+        score += 6
+        factors.append({"code": "NEW_ACCOUNT_UNSIGNED", "label": "Newly registered account with unsigned proof", "impact": "LOW"})
+    score = max(0, min(100, int(score)))
     level = "CRITICAL" if score >= 80 else "HIGH" if score >= 55 else "MEDIUM" if score >= 30 else "LOW"
     if not factors:
         factors.append({"code": "CLEAN_PROFILE_MATCH", "label": "Declared fields align cleanly with evidence", "impact": "LOW"})
-    return {"riskScore": score, "riskLevel": level, "modelVersion": "deterministic-fallback-v1", "riskFactors": factors}
+    return {"riskScore": score, "riskLevel": level, "modelVersion": "deterministic-fallback-v2", "riskFactors": factors}
 
 
 RICH_LIST_TASKS = {
@@ -195,8 +416,13 @@ def _clean_ai_text(raw: str, *, strip_markdown: bool = False) -> str:
             s = line.strip()
             if not s:
                 continue
+            has_heading_frame = bool(re.match(r"^\s*(?:#{1,6}\s+|\*\*.*\*\*\s*$|__.*__\s*$)", s))
             plain_line = re.sub(r"[*_`#]+", "", s).strip()
-            if re.fullmatch(r"(?:[A-Za-z0-9 &/'-]{1,40}(?:Profile|Bio|Summary|Overview|Program|Bio:|Program:|Title:))", plain_line, re.I):
+            if (has_heading_frame or plain_line.endswith(":")) and re.fullmatch(
+                r"(?:[A-Za-z0-9 &/'-]{1,40}(?:Profile|Bio|Summary|Overview|Program)|(?:Bio|Profile|Summary|Overview|Program|Title|Subject)\s*:)",
+                plain_line,
+                re.I,
+            ):
                 continue
             if re.match(r"^(?:Program|Profile|Subject|Title)\s*:\s*[^.]{0,80}$", plain_line, re.I):
                 continue

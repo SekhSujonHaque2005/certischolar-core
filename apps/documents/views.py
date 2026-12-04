@@ -162,6 +162,7 @@ def application_detail(request, application_id):
     if request.method == "PATCH":
         if request.portal_user.role != Role.STUDENT:
             raise APIError(403, "Only the student can edit a draft.")
+        require_verified_onboarding(request.portal_user, "Complete onboarding verification before editing an application.")
         raw = json_object(request, allowed=APPLICATION_FIELDS | {"custom_responses"})
         data = declared_values(raw)
         with transaction.atomic():

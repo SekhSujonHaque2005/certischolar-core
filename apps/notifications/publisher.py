@@ -98,6 +98,44 @@ def render_template(template_name: str, recipient_name: str = "", scheme_title: 
         return title, wrap(title, f"The deadline for <strong>{scheme}</strong> is approaching.",
                            f'<p><a href="{link}">Open your scholarship workspace</a></p>')
 
+    if template_name == "onboarding_reupload":
+        subject = "Action required: Re-upload your CertiScholar verification document"
+        note_html = f'<p style="background:#f7f7f7;padding:12px 14px;border-radius:8px;"><strong>Administrator note:</strong> {scheme}</p>' if scheme_title else ""
+        html_body = wrap(
+            "Document Re-upload Access Granted",
+            "An institutional administrator reviewed your verification submission and unlocked document re-upload for your account.",
+            f'{note_html}<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">Re-upload Verification Document</a></p>',
+        )
+        return subject, html_body
+
+    if template_name == "onboarding_approved":
+        subject = "Account approved: CertiScholar verification complete"
+        html_body = wrap(
+            "Verification Approved",
+            "Your institutional verification is approved. Scholarship applications and portal workflows are now unlocked.",
+            f'<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">Open CertiScholar Portal</a></p>',
+        )
+        return subject, html_body
+
+    if template_name == "onboarding_rejected":
+        subject = "CertiScholar onboarding verification update"
+        note_html = f'<p style="background:#f7f7f7;padding:12px 14px;border-radius:8px;"><strong>Details:</strong> {scheme}</p>' if scheme_title else ""
+        html_body = wrap(
+            "Verification Not Approved",
+            "Your onboarding verification could not be approved in its current state.",
+            f'{note_html}<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">View Verification Status</a></p>',
+        )
+        return subject, html_body
+
+    if template_name == "onboarding_submitted":
+        subject = f"Onboarding upload awaiting review: {scheme_title or 'New submission'}"
+        html_body = wrap(
+            "New Verification Submission",
+            f"An account (<strong>{scheme}</strong>) uploaded an onboarding document awaiting administrator verification.",
+            f'<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">Open Verification Queue</a></p>',
+        )
+        return subject, html_body
+
     subject = f"CertiScholar update: {scheme_title or 'Portal Notification'}"
     html_body = wrap(
         "Portal Update",

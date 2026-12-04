@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import timedelta
 from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth.password_validation import validate_password
@@ -327,6 +328,21 @@ def account_onboarding(request):
     if request.method == "GET":
         return JsonResponse(onboarding.to_summary(include_ocr=True))
 
+    if not onboarding.can_upload:
+        if onboarding.is_verified:
+            raise APIError(403, "Your account is already verified and document uploads are locked.", code="onboarding_locked")
+        if onboarding.status in {OnboardingVerification.Status.SUBMITTED, OnboardingVerification.Status.UNDER_REVIEW}:
+            raise APIError(
+                403,
+                "Your verification document is already submitted and under Admin review. You can re-upload only after an Admin grants re-upload access.",
+                code="reupload_access_required",
+            )
+        raise APIError(
+            403,
+            "Re-upload access has not been granted by an administrator.",
+            code="reupload_access_required",
+        )
+
     uploaded = request.FILES.get("file")
     if uploaded is None:
         raise APIError(400, "Attach an identity or authority document under 'file'.")
@@ -365,20 +381,25 @@ def account_onboarding(request):
 
     ocr_data = analyze_document_remote(
         raw, mime_type=mime, doc_type=doc_type, tenant=user.tenant_id, declared_profile=declared_ctx
-    ) or local_onboarding_ocr_fallback(raw, mime)
+    ) or local_onboarding_ocr_fallback(raw, mime, doc_type=doc_type, declared_profile=declared_ctx)
 
-    extracted = (ocr_data.get("aiVerification") or {}).get("extractedFields") or {}
+    ai_ver = ocr_data.get("aiVerification") or {}
+    extracted = ai_ver.get("extractedFields") or {}
+    consistency = ai_ver.get("consistencyStatus") or "NEEDS_REVIEW"
+    profile_delta = 0.55 if consistency == "MISMATCH_DETECTED" else (0.2 if consistency == "NEEDS_REVIEW" and not extracted else 0.0)
     age_hours = max(0.5, (timezone.now() - user.created_at).total_seconds() / 3600.0)
+    recent_sub = 1 if (onboarding.submitted_at and onboarding.submitted_at >= timezone.now() - timedelta(hours=24)) else 0
     risk = score_risk({
         "claimed_percentage": declared_ctx.get("percentage"),
         "ocr_percentage": extracted.get("percentage"),
         "claimed_income": declared_ctx.get("annualIncome"),
         "ocr_income": extracted.get("annualIncome"),
         "duplicate_checksum": duplicate,
+        "submission_velocity_24h": recent_sub,
         "ocr_confidence": ocr_data.get("aggregateConfidence", 0.75),
         "has_digital_signature": (ocr_data.get("credential") or {}).get("status") == "SIGNATURE_VALID",
-        "doc_type_mismatch": (ocr_data.get("aiVerification") or {}).get("consistencyStatus") == "MISMATCH_DETECTED",
-        "onboarding_profile_delta": 0.45 if (ocr_data.get("aiVerification") or {}).get("consistencyStatus") == "MISMATCH_DETECTED" else 0.0,
+        "doc_type_mismatch": consistency == "MISMATCH_DETECTED",
+        "onboarding_profile_delta": profile_delta,
         "account_age_hours": age_hours,
         "prior_rejections": 1 if onboarding.rejection_reason else 0,
         "statement_text": (ocr_data.get("rawText") or "")[:1200],

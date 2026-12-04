@@ -62,7 +62,56 @@ def test_onboarding_verification_gate_ocr_and_admin_approval(client):
     )
     assert upload.status_code == 201
     assert upload.json()["status"] == "under_review"
+    assert upload.json()["canUpload"] is False
     assert upload.json()["riskScore"] >= 0
+
+    # Student cannot re-upload once submitted without Admin granting re-upload access
+    blocked_reupload = client.post(
+        "/api/v1/account/onboarding/",
+        data={
+            "document_type": "STUDENT_ID",
+            "declared_data": json.dumps({"fullName": "Ananya Sharma", "percentage": 88.5, "annualIncome": 150000}),
+            "file": SimpleUploadedFile("id_card_2.pdf", pdf_bytes, content_type="application/pdf"),
+        },
+        **_bearer(student),
+    )
+    assert blocked_reupload.status_code == 403
+    assert blocked_reupload.json()["code"] == "reupload_access_required"
+
+    # Student still cannot apply while under review
+    blocked_under_review = client.post(
+        "/api/v1/applications/",
+        data=json.dumps({"scheme_code": "lpu-ews-2026", "declared_percentage": 88.5, "declared_annual_income": 150000, "submit": True}),
+        content_type="application/json",
+        **_bearer(student),
+    )
+    assert blocked_under_review.status_code == 403
+
+    # Admin grants re-upload access -> automatically queues critical re-upload email + unlocks upload
+    reupload_grant = client.post(
+        f"/api/v1/admin/verifications/{student.pk}/decision/",
+        data=json.dumps({"action": "REQUEST_REUPLOAD"}),
+        content_type="application/json",
+        **_bearer(admin),
+    )
+    assert reupload_grant.status_code == 200
+    assert reupload_grant.json()["onboarding"]["canUpload"] is True
+    assert reupload_grant.json()["onboarding"]["reuploadAllowed"] is True
+    from apps.notifications.models import EmailOutbox
+    assert EmailOutbox.objects.filter(to_email=student.email, template_name="onboarding_reupload").exists()
+
+    # Now student can upload the updated document once
+    reupload = client.post(
+        "/api/v1/account/onboarding/",
+        data={
+            "document_type": "STUDENT_ID",
+            "declared_data": json.dumps({"fullName": "Ananya Sharma", "percentage": 88.5, "annualIncome": 150000}),
+            "file": SimpleUploadedFile("id_card_clear.pdf", pdf_bytes, content_type="application/pdf"),
+        },
+        **_bearer(student),
+    )
+    assert reupload.status_code == 201
+    assert reupload.json()["canUpload"] is False
 
     queue = client.get("/api/v1/admin/verifications/?status=under_review", **_bearer(admin))
     assert queue.status_code == 200
@@ -76,6 +125,16 @@ def test_onboarding_verification_gate_ocr_and_admin_approval(client):
     )
     assert decision.status_code == 200
     assert decision.json()["onboarding"]["isVerified"] is True
+    assert EmailOutbox.objects.filter(to_email=student.email, template_name="onboarding_approved").exists()
+
+    # Verify fallback OCR confidence & risk scores are dynamic (not hardcoded 78% / 8)
+    from services.ai_client import local_onboarding_ocr_fallback, score_risk
+    with override_settings(AI_SPACE_URL="", GEMINI_API_KEY="", HF_API_TOKEN=""):
+        img_ocr = local_onboarding_ocr_fallback(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png", doc_type="STUDENT_ID")
+        assert img_ocr["aggregateConfidence"] < 0.5
+        low_risk = score_risk({"claimed_percentage": 88.5, "ocr_percentage": 88.5, "ocr_confidence": 0.92, "has_digital_signature": True})
+        high_risk = score_risk({"claimed_percentage": 95.0, "ocr_percentage": 62.0, "ocr_confidence": 0.45, "duplicate_checksum": True})
+        assert high_risk["riskScore"] > low_risk["riskScore"] + 40
 
     allowed = client.post(
         "/api/v1/applications/",

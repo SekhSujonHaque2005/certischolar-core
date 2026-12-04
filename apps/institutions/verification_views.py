@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+from django.conf import settings
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
@@ -78,10 +79,12 @@ def verification_decision(request, user_id):
     actor = request.portal_user
     data = json_object(request, allowed={"action", "reason", "notes"})
     action = text_value(data, "action", 24, required=True).upper()
-    reason = text_value(data, "reason", 800, required=action in {"REQUEST_REUPLOAD", "REJECT"})
+    reason = text_value(data, "reason", 800, required=action == "REJECT")
     notes = text_value(data, "notes", 800, required=False)
     if action not in {"APPROVE", "REQUEST_REUPLOAD", "REJECT"}:
         raise APIError(400, "Choose APPROVE, REQUEST_REUPLOAD, or REJECT.")
+    if action == "REQUEST_REUPLOAD" and not reason:
+        reason = notes or "Administrator granted document re-upload access. Please upload a clearer scan for review."
 
     tenant = institution(request)
     now = timezone.now()
@@ -118,11 +121,32 @@ def verification_decision(request, user_id):
             reason=reason or notes,
             role=target.role,
         )
+        portal_map = {
+            Role.STUDENT: getattr(settings, "STUDENT_PORTAL_URL", "") or "https://student.certischolar.company",
+            Role.REVIEWER: getattr(settings, "REVIEWER_PORTAL_URL", "") or "https://reviewer.certischolar.company",
+            Role.COMMITTEE: getattr(settings, "COMMITTEE_PORTAL_URL", "") or "https://committee.certischolar.company",
+            Role.AGENCY: "https://agency.certischolar.company",
+            Role.ADMIN: "https://admin.certischolar.company",
+        }
+        portal_base = (portal_map.get(target.role) or "https://certischolar.company").rstrip("/")
+        if action == "REQUEST_REUPLOAD":
+            tpl_name = "onboarding_reupload"
+            tpl_url = f"{portal_base}/#/onboarding"
+            tpl_title = reason
+        elif action == "APPROVE":
+            tpl_name = "onboarding_approved"
+            tpl_url = f"{portal_base}/#/apply" if target.role == Role.STUDENT else f"{portal_base}/#/"
+            tpl_title = "Approved"
+        else:
+            tpl_name = "onboarding_rejected"
+            tpl_url = f"{portal_base}/#/onboarding"
+            tpl_title = reason
         queue_email_notification(
             to_email=target.email,
-            template_name="onboarding_decision",
+            template_name=tpl_name,
             recipient_name=target.full_name,
-            scheme_title=onboarding.status.upper(),
+            scheme_title=tpl_title,
+            portal_url=tpl_url,
             tenant_id=tenant.pk,
             priority=EmailOutbox.PRIORITY_CRITICAL,
         )
