@@ -265,11 +265,8 @@ def apply_release(tenant, row, actor):
         return
     if current.institution_id != tenant.pk or current.updated_at != row.base_revision:
         raise APIError(409, "The scheme changed before release. Review a new proposal.")
-    if current.applications.filter(submitted_at__isnull=False).exists() and (
-        current.academic_cycle != values["academic_cycle"] or current.quota_seats != values["quota_seats"]
-        or current.benefit_summary != values["benefit_summary"]
-    ):
-        raise APIError(409, "Use a new scheme code when rolling over a cycle with submissions.")
+    if current.applications.filter(submitted_at__isnull=False).exists() and current.academic_cycle != values["academic_cycle"]:
+        raise APIError(409, "Use a new scheme code when rolling over an academic cycle with existing submissions.")
     for key, value in values.items():
         setattr(current, key, value)
     current.save(update_fields=[*values, "updated_at"])

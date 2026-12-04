@@ -918,6 +918,7 @@ def accept_staff_invitation(request):
     email = (payload.get("email") or "").strip().lower()
     full_name = (payload.get("name") or "").strip()
     password = payload.get("password") or ""
+    invite_code = (payload.get("invite_code") or payload.get("code") or "").strip().upper()
     ip, ua = _client_meta(payload, request)
 
     if not email or not full_name or len(password) < 8:
@@ -932,6 +933,11 @@ def accept_staff_invitation(request):
         )
         if invite is None or invite.role not in (Role.REVIEWER, Role.COMMITTEE):
             return JsonResponse({"error": "No active staff invitation found for this email."}, status=404)
+        if invite.invite_code:
+            if not invite_code:
+                return JsonResponse({"error": "Enter the verification code sent to your invited email."}, status=400)
+            if not hmac.compare_digest(invite_code, invite.invite_code.upper()):
+                return JsonResponse({"error": "Invalid invitation verification code."}, status=403)
         if User.objects.filter(email=email).exists():
             return JsonResponse({"error": "An account already exists for this email."}, status=409)
 

@@ -65,6 +65,30 @@ PILOT_SCHEMES = [
         "quota_seats": 400,
         "tags": ["Undergraduate", "Merit-Based", "LPUNEST"],
         "image_url": "/images/card-code.jpg",
+        "disbursement_schedule": "Per Semester",
+        "is_renewable": True,
+        "contact_email": "scholarships@lpu.in",
+        "target_audience": ["Full-time B.Tech and Honours students", "Incoming LPUNEST top percentile qualifiers"],
+        "selection_stages": ["Automated Merit Screening", "Document Verification", "Committee Quorum Approval"],
+        "min_documents_required": 2,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "12th Board Marksheet",
+                "required": True,
+                "reason": "Verifies qualifying board percentage for academic merit tier.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "admission_letter",
+                "docType": "ADMISSION_LETTER",
+                "label": "Admission / LPUNEST Offer Letter",
+                "required": True,
+                "reason": "Confirms active enrollment and LPUNEST entrance merit rank.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Tuition waiver for incoming and continuing B.Tech and honours scholars meeting LPUNEST and qualifying board percentile thresholds.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -88,6 +112,38 @@ PILOT_SCHEMES = [
         "quota_seats": 300,
         "tags": ["EWS", "Need-Based", "Income Verified"],
         "image_url": "/images/card-design.jpg",
+        "disbursement_schedule": "Per Semester",
+        "is_renewable": True,
+        "contact_email": "finaid@lpu.in",
+        "target_audience": ["Undergraduate EWS households under INR 2.5L annual income"],
+        "selection_stages": ["Income & Merit Pre-check", "Document Verification", "Committee Quorum Review"],
+        "min_documents_required": 2,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "Latest Qualifying Marksheet",
+                "required": True,
+                "reason": "Confirms minimum 60% academic standing.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "income_certificate",
+                "docType": "INCOME_CERTIFICATE",
+                "label": "Official Family Income Certificate",
+                "required": True,
+                "reason": "Verifies annual household income under INR 2,50,000.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "bonafide_certificate",
+                "docType": "BONAFIDE_CERTIFICATE",
+                "label": "Bonafide Enrollment Certificate",
+                "required": False,
+                "reason": "Optional campus confirmation for continuing scholars.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Financial support for students from economically weaker households with verified annual family income under INR 2.5L.",
         "trust_slug": "lpu-inclusion-csr-trust-2027",
     },
@@ -111,6 +167,31 @@ PILOT_SCHEMES = [
         "quota_seats": 150,
         "tags": ["Teacher Wards", "Armed Forces", "Paramilitary"],
         "image_url": "/images/card-finance.jpg",
+        "disbursement_schedule": "Per Semester",
+        "is_renewable": True,
+        "contact_email": "welfare@lpu.in",
+        "target_audience": ["Wards of school/university educators", "Wards of armed forces and paramilitary personnel"],
+        "selection_stages": ["Eligibility Screening", "Service & Academic Proof Check", "Committee Approval"],
+        "min_documents_required": 2,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "12th Board Marksheet",
+                "required": True,
+                "reason": "Verifies qualifying 65%+ academic threshold.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "service_proof",
+                "docType": "OTHER_DOCUMENT",
+                "customLabel": "Parent Service / Educator Employment Certificate",
+                "label": "Parent Service / Educator Employment Certificate",
+                "required": True,
+                "reason": "Verifies dependent eligibility under educator or defense ward quota.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Institutional fee waiver supporting dependents of educators, armed forces personnel, and paramilitary service members.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -134,6 +215,31 @@ PILOT_SCHEMES = [
         "quota_seats": 100,
         "tags": ["National Medalists", "State Champions", "Sports"],
         "image_url": "/images/card-business.jpg",
+        "disbursement_schedule": "Annual",
+        "is_renewable": True,
+        "contact_email": "sports@lpu.in",
+        "target_audience": ["National and State sports medalists", "Cultural championship awardees"],
+        "selection_stages": ["Sports Trial & Credential Audit", "Document Verification", "Committee Finalization"],
+        "min_documents_required": 2,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "Qualifying Academic Marksheet",
+                "required": True,
+                "reason": "Confirms minimum 55% academic eligibility.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "sports_merit",
+                "docType": "OTHER_DOCUMENT",
+                "customLabel": "National / State Sports Merit Certificate",
+                "label": "National / State Sports Merit Certificate",
+                "required": True,
+                "reason": "Validates federation-issued national or state competition placement.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Fee waiver and residential support for verified national and state sports medalists and cultural awardees.",
         "trust_slug": None,
     },
@@ -157,6 +263,46 @@ PILOT_SCHEMES = [
         "quota_seats": 500,
         "tags": ["SC/ST", "Post-Matric", "DigiLocker"],
         "image_url": "/images/card-data.jpg",
+        "disbursement_schedule": "Annual",
+        "is_renewable": True,
+        "contact_email": "nodal.scholarships@lpu.in",
+        "target_audience": ["Statutory Post-Matric SC/ST scholars with household income under INR 2.5L"],
+        "selection_stages": ["Statutory Eligibility Check", "Income & Category Verification", "Committee Endorsement"],
+        "min_documents_required": 3,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "Latest Board / Semester Marksheet",
+                "required": True,
+                "reason": "Confirms qualifying 50%+ academic eligibility.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "income_certificate",
+                "docType": "INCOME_CERTIFICATE",
+                "label": "Tehsildar Income Certificate",
+                "required": True,
+                "reason": "Confirms household income within INR 2,50,000 statutory cap.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "caste_certificate",
+                "docType": "CASTE_CERTIFICATE",
+                "label": "Official Category / Caste Certificate",
+                "required": True,
+                "reason": "Verifies statutory post-matric category eligibility.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "residence_proof",
+                "docType": "RESIDENCE_PROOF",
+                "label": "Punjab / State Domicile Certificate",
+                "required": False,
+                "reason": "Supports state quota verification.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Statutory fee support coordinated through institutional verification for eligible post-matric scholarship applicants.",
         "trust_slug": "lpu-inclusion-csr-trust-2027",
     },
@@ -180,6 +326,39 @@ PILOT_SCHEMES = [
         "quota_seats": 60,
         "tags": ["Research Fellowship", "IEEE/Scopus", "Honours"],
         "image_url": "/images/card-marketing.jpg",
+        "disbursement_schedule": "Per Semester",
+        "is_renewable": True,
+        "contact_email": "research.cell@lpu.in",
+        "target_audience": ["Undergraduate Honours researchers with 80%+ standing"],
+        "selection_stages": ["Research Proposal Review", "Document Verification", "Dean Committee Vote"],
+        "min_documents_required": 2,
+        "required_documents": [
+            {
+                "id": "marksheet_12th",
+                "docType": "MARKSHEET_12TH",
+                "label": "Academic Transcript / Marksheet",
+                "required": True,
+                "reason": "Confirms minimum 80% honours academic standing.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "recommendation_letter",
+                "docType": "RECOMMENDATION_LETTER",
+                "label": "Faculty Mentor Recommendation Letter",
+                "required": True,
+                "reason": "Attests research supervision and lab fellowship readiness.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+            {
+                "id": "research_abstract",
+                "docType": "OTHER_DOCUMENT",
+                "customLabel": "Research Paper / Innovation Abstract",
+                "label": "Research Paper / Innovation Abstract",
+                "required": False,
+                "reason": "Optional IEEE/Scopus draft or prototype specification.",
+                "acceptedFormats": ["PDF", "JPG", "PNG"],
+            },
+        ],
         "description": "Term fellowship and lab compute allocation for undergraduate researchers publishing peer-reviewed technical work.",
         "trust_slug": "lpu-merit-endowment-2027",
     },
@@ -261,12 +440,36 @@ class Command(BaseCommand):
             schemes_ready = ScholarshipScheme.objects.filter(code__in=[s["code"] for s in PILOT_SCHEMES]).exists()
             accounts_ready = (not with_accounts) or User.objects.filter(email=PILOT_USERS[0]["email"]).exists()
             if schemes_ready and accounts_ready:
+                admin_actor = User.objects.filter(tenant_id=LEGACY_TENANT, role=Role.ADMIN).order_by("-is_superuser", "created_at").first()
                 for raw in PILOT_SCHEMES:
                     ScholarshipScheme.objects.filter(code=raw["code"], image_url="").update(image_url=raw["image_url"])
+                    scheme_obj = ScholarshipScheme.objects.filter(code=raw["code"]).first()
+                    if scheme_obj:
+                        updates = []
+                        if not scheme_obj.required_documents:
+                            scheme_obj.required_documents = raw["required_documents"]
+                            scheme_obj.min_documents_required = raw["min_documents_required"]
+                            updates.extend(["required_documents", "min_documents_required"])
+                        if not scheme_obj.selection_stages:
+                            scheme_obj.selection_stages = raw["selection_stages"]
+                            updates.append("selection_stages")
+                        if not scheme_obj.target_audience:
+                            scheme_obj.target_audience = raw["target_audience"]
+                            updates.append("target_audience")
+                        if not scheme_obj.disbursement_schedule:
+                            scheme_obj.disbursement_schedule = raw["disbursement_schedule"]
+                            updates.append("disbursement_schedule")
+                        if not scheme_obj.contact_email:
+                            scheme_obj.contact_email = raw["contact_email"]
+                            updates.append("contact_email")
+                        if updates:
+                            scheme_obj.save(update_fields=[*updates, "updated_at"])
+                        if admin_actor:
+                            ensure_default_scheme_policy(scheme_obj, admin_actor, LEGACY_TENANT)
                 OpportunityVersion.objects.filter(authority_reference="CSR-2027-LPU-01", image_url="").update(
                     image_url="/images/lerova-magazine.jpg"
                 )
-                self.stdout.write("Pilot seed records already present; skipping --if-empty seed.")
+                self.stdout.write("Pilot seed records already present; synced document checklists cleanly.")
                 return
 
         lpu, _ = Institution.objects.update_or_create(

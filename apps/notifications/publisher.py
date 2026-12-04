@@ -76,9 +76,21 @@ def render_template(template_name: str, recipient_name: str = "", scheme_title: 
         )
         return subject, html_body
 
-    if template_name in {"staff_invited", "reviewer_assigned", "committee_assigned"}:
+    if template_name == "staff_invited":
+        code_block = (
+            f'<p style="font-size:24px;font-weight:700;letter-spacing:4px;background:#f7f7f7;padding:12px 16px;border-radius:10px;display:inline-block;">{app_no}</p>'
+            if app_no else ""
+        )
+        role_hint = f" as <strong>{name}</strong>" if recipient_name else ""
+        html_body = wrap(
+            "Institutional Staff Invitation",
+            f"{scheme} has invited you{role_hint} to join the CertiScholar university workspace. Use this verification code on the activation screen:",
+            f'{code_block}<p><a href="{link}" style="color:#ff5a2b;font-weight:600;">Activate Staff Account</a></p>',
+        )
+        return "You are invited to CertiScholar Staff Portal", html_body
+
+    if template_name in {"reviewer_assigned", "committee_assigned"}:
         title, lead = {
-            "staff_invited": ("Institutional staff invitation", f"{scheme} has invited you to a staff role."),
             "reviewer_assigned": ("Document review task", f"Application <strong>{app_no}</strong> is assigned to your review queue."),
             "committee_assigned": ("Committee review task", f"Application <strong>{app_no}</strong> is ready for your committee review."),
         }[template_name]

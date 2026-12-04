@@ -3770,6 +3770,30 @@ paths:
                 $ref: "#/components/schemas/StaffInvitation"
         default:
           $ref: "#/components/responses/Error"
+  "/api/v1/admin/staff-invitations/{invitation_id}/resend/":
+    post:
+      operationId: "resendStaffInvitation"
+      summary: "Send or resend an invitation verification code email"
+      tags: ["Institution"]
+      security:
+        - PortalBearer: []
+      parameters:
+        -
+          name: "invitation_id"
+          in: "path"
+          required: true
+          schema:
+            type: "string"
+            format: "uuid"
+      responses:
+        200:
+          description: "Successful response"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StaffInvitation"
+        default:
+          $ref: "#/components/responses/Error"
   /api/v1/admin/departments/:
     get:
       operationId: "listInstitutionDepartments"

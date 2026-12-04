@@ -79,6 +79,7 @@ def normalize_required_documents(raw) -> list[dict]:
         if doc_type not in DocumentType.values:
             raise APIError(400, f"Unsupported document type '{doc_type}' in required_documents.")
         doc_label = text_value(item, "label", 80, required=True)
+        custom_label = text_value(item, "customLabel", 80, required=False) or text_value(item, "custom_label", 80, required=False)
         entry_id = text_value(item, "id", 64, required=False) or f"doc_{idx + 1}"
         entry_id = re.sub(r"[^a-z0-9_-]+", "_", entry_id.lower()).strip("_") or f"doc_{idx + 1}"
         if entry_id in seen:
@@ -93,6 +94,7 @@ def normalize_required_documents(raw) -> list[dict]:
             "id": entry_id,
             "docType": doc_type,
             "label": doc_label,
+            "customLabel": custom_label or (doc_label if doc_type == DocumentType.OTHER_DOCUMENT else ""),
             "required": required_flag,
             "reason": reason,
             "instructions": instructions,

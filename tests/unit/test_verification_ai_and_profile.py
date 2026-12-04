@@ -208,21 +208,102 @@ def test_profile_settings_password_staff_invite_inbox_ai_and_match(client):
     assert ai_res.status_code == 200
     assert ai_res.json()["text"]
 
-    invite = StaffInvitation.objects.create(
-        institution_id="lpu-main",
-        email="new.reviewer@lpu.in",
-        role=Role.REVIEWER,
-        invited_by=admin,
-        expires_at=timezone.now() + timedelta(days=3),
+    # Admin invite endpoint generates invite_code + queues critical email + supports resend, and accept requires code
+    created_inv = client.post(
+        "/api/v1/admin/staff-invitations/",
+        data=json.dumps({"email": "new.reviewer@lpu.in", "role": "reviewer", "reason": "Pilot verification reviewer"}),
+        content_type="application/json",
+        **_bearer(admin),
     )
+    assert created_inv.status_code == 201
+    invite_payload = created_inv.json()
+    assert invite_payload["inviteCode"]
+    from apps.notifications.models import EmailOutbox
+    assert EmailOutbox.objects.filter(to_email="new.reviewer@lpu.in", template_name="staff_invited").exists()
+
+    resent = client.post(
+        f"/api/v1/admin/staff-invitations/{invite_payload['id']}/resend/",
+        data="{}",
+        content_type="application/json",
+        **_bearer(admin),
+    )
+    assert resent.status_code == 200
+    assert resent.json()["emailQueued"] is True
+
+    bad_accept = client.post(
+        "/internal/v1/auth/accept-invitation",
+        data=json.dumps({"email": "new.reviewer@lpu.in", "invite_code": "WRONG999", "name": "Invited Verifier", "password": "VerifierPass!123"}),
+        content_type="application/json",
+        HTTP_X_INTERNAL_SECRET="internal-sec",
+    )
+    assert bad_accept.status_code == 403
+
     accept = client.post(
         "/internal/v1/auth/accept-invitation",
-        data=json.dumps({"email": invite.email, "name": "Invited Verifier", "password": "VerifierPass!123"}),
+        data=json.dumps({
+            "email": "new.reviewer@lpu.in",
+            "invite_code": invite_payload["inviteCode"],
+            "name": "Invited Verifier",
+            "password": "VerifierPass!123",
+        }),
         content_type="application/json",
         HTTP_X_INTERNAL_SECRET="internal-sec",
     )
     assert accept.status_code == 201
-    assert OnboardingVerification.objects.get(user__email=invite.email).status == "pending"
+    assert OnboardingVerification.objects.get(user__email="new.reviewer@lpu.in").status == "pending"
+
+    # Admin can edit seeded scheme with submitted pilot application multiple times with If-Match
+    approver = User.objects.get(email="approver.pilot@certischolar.company")
+    approver.last_oidc_acr = "cs-loa2"
+    approver.save(update_fields=["last_oidc_acr"])
+    for round_num in (1, 2):
+        managed = client.get("/api/v1/admin/schemes/lpu-nest-merit-2027/", **_bearer(admin))
+        assert managed.status_code == 200
+        s = managed.json()
+        prop = client.post(
+            "/api/v1/admin/scheme-changes/",
+            data=json.dumps({
+                "scheme_code": "lpu-nest-merit-2027",
+                "effective_on": timezone.localdate().isoformat(),
+                "definition": {
+                    "title": f"LPUNEST Academic Merit (Updated #{round_num})",
+                    "publisher": s["publisher"],
+                    "category": s["category"],
+                    "education_level": s["educationLevel"],
+                    "location": s["location"],
+                    "academic_cycle": s["academicCycle"],
+                    "deadline": s["deadline"],
+                    "benefit_summary": f"100% Waiver Tier {round_num}",
+                    "description": s["description"],
+                    "quota_seats": 400 + round_num * 10,
+                    "is_active": True,
+                    "required_documents": s["requiredDocuments"],
+                    "min_documents_required": s["minDocumentsRequired"],
+                },
+            }),
+            content_type="application/json",
+            HTTP_IF_MATCH=managed.headers["ETag"],
+            **_bearer(admin),
+        )
+        assert prop.status_code == 201, prop.content
+        cid = prop.json()["id"]
+        c_det = client.get(f"/api/v1/admin/scheme-changes/{cid}/", **_bearer(approver))
+        c_app = client.post(
+            f"/api/v1/admin/scheme-changes/{cid}/transition/",
+            data=json.dumps({"action": "APPROVE", "reason": "Looks good"}),
+            content_type="application/json",
+            HTTP_IF_MATCH=c_det.headers["ETag"],
+            **_bearer(approver),
+        )
+        assert c_app.status_code == 200
+        c_rel = client.post(
+            f"/api/v1/admin/scheme-changes/{cid}/transition/",
+            data=json.dumps({"action": "APPLY", "reason": "Apply edit"}),
+            content_type="application/json",
+            HTTP_IF_MATCH=c_app.headers["ETag"],
+            **_bearer(approver),
+        )
+        assert c_rel.status_code == 200, c_rel.content
 
     agency_user = User.objects.get(email="agency.pilot@certischolar.company")
     ag_overview = client.get("/api/v1/agencies/overview/", **_bearer(agency_user))

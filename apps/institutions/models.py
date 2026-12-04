@@ -56,6 +56,7 @@ class StaffInvitation(models.Model):
     institution = models.ForeignKey(Institution, on_delete=models.PROTECT)
     email = models.EmailField()
     role = models.CharField(max_length=24)
+    invite_code = models.CharField(max_length=24, blank=True, default="")
     invited_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name="+")
     accepted_by = models.ForeignKey(settings.AUTH_USER_MODEL, null=True, on_delete=models.PROTECT, related_name="+")
     expires_at = models.DateTimeField()

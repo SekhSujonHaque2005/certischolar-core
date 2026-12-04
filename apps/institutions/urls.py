@@ -19,6 +19,7 @@ urlpatterns = [
     path("verifications/<uuid:user_id>/decision/", verification_views.verification_decision, name="institution-verification-decision"),
     path("staff-invitations/", views.invitations, name="institution-invitations"),
     path("staff-invitations/<uuid:invitation_id>/", views.invitation, name="institution-invitation"),
+    path("staff-invitations/<uuid:invitation_id>/resend/", views.resend_invitation, name="institution-invitation-resend"),
     path("departments/", views.department_collection, name="institution-departments"),
     path("departments/<uuid:item_id>/", views.department_detail, name="institution-department"),
     path("academic-cycles/", views.cycle_collection, name="institution-academic-cycles"),

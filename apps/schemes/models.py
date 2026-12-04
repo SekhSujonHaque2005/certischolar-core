@@ -53,6 +53,9 @@ class ScholarshipScheme(models.Model):
         verbose_name = "Scholarship Scheme"
         verbose_name_plural = "Scholarship Schemes"
 
+    def __str__(self) -> str:
+        return f"{self.title} ({self.code})"
+
     def to_dict(self) -> dict:
         return {
             "id": str(self.id),
@@ -105,7 +108,7 @@ class SchemeMedia(models.Model):
         ordering = ["-created_at", "id"]
 
     def __str__(self) -> str:
-        return f"{self.title} ({self.code})"
+        return f"{self.file_name} ({self.id})"
 
 
 class SchemeShortlist(models.Model):

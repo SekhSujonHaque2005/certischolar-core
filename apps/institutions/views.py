@@ -1,6 +1,8 @@
 """Institution-scoped administration for portal clients."""
 
+import secrets
 from datetime import timedelta
+from urllib.parse import quote
 
 from django.core.exceptions import ValidationError
 from django.conf import settings
@@ -11,11 +13,12 @@ from django.http import JsonResponse
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.views.decorators.csrf import csrf_exempt
-from django.views.decorators.http import require_GET, require_http_methods
+from django.views.decorators.http import require_GET, require_http_methods, require_POST
 
 from apps.documents.workflow import command, complete_command
 from apps.identity.authentication import require_roles
 from apps.identity.models import Role, User
+from apps.notifications.models import EmailOutbox
 from apps.notifications.publisher import queue_email_notification
 from apps.schemes.models import ScholarshipScheme
 from certischolar.api import APIError, json_object, page, text_value, uuid_value
@@ -59,13 +62,35 @@ def institution_settings(request):
     return resource(row, institution_data)
 
 
-def invite_data(row):
-    return {
+def invite_data(row, *, include_code: bool = False):
+    data = {
         "id": str(row.pk), "email": row.email, "role": row.role,
         "status": "ACCEPTED" if row.accepted_by_id else "REVOKED" if row.closed_at else
         "EXPIRED" if row.expires_at <= timezone.now() else "PENDING",
         "expiresAt": row.expires_at.isoformat(),
+        "hasVerificationCode": bool(row.invite_code),
     }
+    if include_code and row.invite_code:
+        data["inviteCode"] = row.invite_code
+    return data
+
+
+def _queue_staff_invite_email(invited: StaffInvitation, tenant_name: str) -> None:
+    auth_base = (getattr(settings, "AUTH_PORTAL_ISSUER", "") or "https://auth.certischolar.company").strip().rstrip("/")
+    activation_url = (
+        f"{auth_base}/accept-invitation?portal=staff"
+        f"&email={quote(invited.email)}&code={quote(invited.invite_code)}"
+    )
+    queue_email_notification(
+        to_email=invited.email,
+        template_name="staff_invited",
+        recipient_name=invited.role.title(),
+        scheme_title=tenant_name,
+        app_number=invited.invite_code,
+        portal_url=activation_url,
+        tenant_id=invited.institution_id,
+        priority=EmailOutbox.PRIORITY_CRITICAL,
+    )
 
 
 @csrf_exempt
@@ -99,16 +124,40 @@ def invitations(request):
             if open_invitations.filter(expires_at__gt=now).exists():
                 raise APIError(409, "An active invitation already exists for this address.")
             open_invitations.filter(expires_at__lte=now).update(closed_at=now)
+            code = secrets.token_hex(4).upper()
             invited = StaffInvitation.objects.create(
-                institution=tenant, email=email, role=role, invited_by=actor, expires_at=now + timedelta(days=7),
+                institution=tenant, email=email, role=role, invite_code=code,
+                invited_by=actor, expires_at=now + timedelta(days=7),
             )
             audit(request, "staff.invited", invited.pk, reason=reason, role=role)
-            queue_email_notification(
-                to_email=email, template_name="staff_invited", scheme_title=tenant.name,
-                portal_url=settings.AUTH_PORTAL_ISSUER, tenant_id=tenant.pk,
-            )
+            _queue_staff_invite_email(invited, tenant.name)
             complete_command(row, invited.pk)
-    return JsonResponse(invite_data(invited), status=201)
+    return JsonResponse(invite_data(invited, include_code=True), status=201)
+
+
+@csrf_exempt
+@require_POST
+@require_roles(Role.ADMIN)
+def resend_invitation(request, invitation_id):
+    actor = request.portal_user
+    require_permission(actor, STAFF_PERMISSION)
+    json_object(request, allowed=set(), empty=True)
+    with transaction.atomic():
+        tenant = institution(request, lock=True)
+        row = get_object_or_404(StaffInvitation.objects.select_for_update(), institution=tenant, pk=invitation_id)
+        if row.accepted_by_id:
+            raise APIError(409, "This invitation has already been accepted.")
+        if row.closed_at is not None:
+            raise APIError(409, "Revoked invitations cannot be re-sent. Create a new invitation.")
+        now = timezone.now()
+        if not row.invite_code:
+            row.invite_code = secrets.token_hex(4).upper()
+        if row.expires_at <= now:
+            row.expires_at = now + timedelta(days=7)
+        row.save(update_fields=["invite_code", "expires_at"])
+        audit(request, "staff.invitation_resent", row.pk, role=row.role)
+        _queue_staff_invite_email(row, tenant.name)
+    return JsonResponse({**invite_data(row, include_code=True), "emailQueued": True})
 
 
 @csrf_exempt
