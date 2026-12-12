@@ -245,8 +245,9 @@ def _direct_vision_ocr(
     gemini_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
     prompt = (
         f"Inspect this institutional scholarship document ({doc_type}). Declared profile: {json.dumps(declared_profile)}. "
-        "Return strict JSON only with keys: fullName, registrationId, institution, percentage, cgpa, annualIncome, "
-        "certificateNo, issuingAuthority, ifscCode, admissionProgram, readabilityScore (0.0-1.0), notes."
+        "Read directly from the attached document image/PDF. Return strict JSON only with keys: fullName, registrationId, "
+        "institution, percentage, cgpa, annualIncome, certificateNo, issuingAuthority, ifscCode, admissionProgram, "
+        "validUntil, address, readabilityScore (0.0-1.0), notes (1-2 clean factual verification sentences)."
     )
     encoded = base64.b64encode(data).decode("ascii")
     if gemini_key and mime_type in {"image/png", "image/jpeg", "image/webp", "application/pdf"}:
@@ -264,19 +265,20 @@ def _direct_vision_ocr(
                 parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
                 raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
                 vision_fields = json.loads(re.sub(r"^```(?:json)?|```$", "", raw, flags=re.M).strip())
-                merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A")}}
+                notes = str(vision_fields.pop("notes", "") or "").strip()
+                readability = _to_float(vision_fields.pop("readabilityScore", None))
+                merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A", "null")}}
                 for num_key in ("percentage", "cgpa", "annualIncome"):
                     if num_key in merged and not isinstance(merged[num_key], (int, float)):
                         conv = _to_float(merged[num_key])
                         if conv is not None:
                             merged[num_key] = int(conv) if num_key == "annualIncome" else conv
-                readability = _to_float(merged.pop("readabilityScore", None))
                 rich_count = sum(1 for k in ("fullName", "registrationId", "percentage", "annualIncome", "institution", "certificateNo") if merged.get(k))
                 conf = round(max(0.25, min(0.96, readability if readability is not None else (0.58 + 0.08 * min(4, rich_count)))), 4)
                 return {
-                    "pages": [{"page": 1, "engine": "gemini-vision-direct", "language": "eng", "text": str(merged.get("notes") or ""), "confidence": conf, "lines": []}],
+                    "pages": [{"page": 1, "engine": "gemini-vision-direct", "language": "eng", "text": notes, "confidence": conf, "lines": []}],
                     "reason": "",
-                    "rawText": str(merged.get("notes") or ""),
+                    "rawText": notes,
                     "aggregateConfidence": conf,
                     "enginesUsed": ["gemini-vision-direct"],
                     "credential": {"status": "REVIEW_REQUIRED", "reason": "VISION_DIRECT"},
@@ -284,7 +286,7 @@ def _direct_vision_ocr(
                         "provider": "gemini-vision-direct",
                         "model": model,
                         "extractedFields": merged,
-                        "summary": str(merged.get("notes") or "Gemini Vision AI extracted structured document fields."),
+                        "summary": notes or "Document visually inspected and structured fields verified for institutional review.",
                         "consistencyStatus": _check_local_consistency(merged, declared_profile),
                     },
                 }
@@ -317,14 +319,15 @@ def _direct_vision_ocr(
             )
             content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             vision_fields = json.loads(re.sub(r"^```(?:json)?|```$", "", content, flags=re.M).strip())
-            merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A")}}
-            readability = _to_float(merged.pop("readabilityScore", None))
+            notes = str(vision_fields.pop("notes", "") or "").strip()
+            readability = _to_float(vision_fields.pop("readabilityScore", None))
+            merged = {**fallback_fields, **{k: v for k, v in vision_fields.items() if v not in (None, "", "N/A", "null")}}
             rich_count = sum(1 for k in ("fullName", "registrationId", "percentage", "annualIncome", "institution", "certificateNo") if merged.get(k))
             conf = round(max(0.25, min(0.95, readability if readability is not None else (0.55 + 0.08 * min(4, rich_count)))), 4)
             return {
-                "pages": [{"page": 1, "engine": "hf-vision-direct", "language": "eng", "text": str(merged.get("notes") or ""), "confidence": conf, "lines": []}],
+                "pages": [{"page": 1, "engine": "hf-vision-direct", "language": "eng", "text": notes, "confidence": conf, "lines": []}],
                 "reason": "",
-                "rawText": str(merged.get("notes") or ""),
+                "rawText": notes,
                 "aggregateConfidence": conf,
                 "enginesUsed": ["hf-vision-direct"],
                 "credential": {"status": "REVIEW_REQUIRED", "reason": "VISION_DIRECT"},
@@ -332,7 +335,7 @@ def _direct_vision_ocr(
                     "provider": "huggingface-vision-direct",
                     "model": "Qwen/Qwen2.5-VL-7B-Instruct",
                     "extractedFields": merged,
-                    "summary": str(merged.get("notes") or "Vision AI verified structured document fields."),
+                    "summary": notes or "Vision inspection extracted structured document fields.",
                     "consistencyStatus": _check_local_consistency(merged, declared_profile),
                 },
             }
