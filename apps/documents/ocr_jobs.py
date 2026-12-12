@@ -145,6 +145,7 @@ def extract(document):
                 "pages": remote["pages"],
                 "reason": remote.get("reason", ""),
                 "credential": remote.get("credential"),
+                "imageVerification": remote.get("imageVerification"),
             }
     args = [
         "-m", "services.ocr.engine", document.mime_type,
@@ -260,6 +261,9 @@ def finish(job, *, result=None, failure=""):
         current.pages = result["pages"]
         current.classification = classify_pages(current.pages, document.doc_type)
         current.reason = result["reason"]
+        img_ver = result.get("imageVerification")
+        if isinstance(img_ver, dict) and img_ver.get("status") == "SUSPICIOUS" and not current.reason:
+            current.reason = "IMAGE_INTEGRITY_ALERT"
         if not current.reason and current.classification["status"] in {"AMBIGUOUS", "TYPE_MISMATCH"}:
             current.reason = "DOCUMENT_TYPE_REVIEW"
         current.state = DocumentOCR.State.REVIEW_REQUIRED if current.reason else DocumentOCR.State.SUCCEEDED
@@ -273,14 +277,25 @@ def finish(job, *, result=None, failure=""):
             record_suggestions(document, current.pages, current.profile_snapshot)
         if credential := result.get("credential"):
             current.credential_check = {
-                **credential, "method": "PDF_SIGNATURE", "documentSha256": document.sha256_checksum,
+                **credential,
+                "method": "PDF_SIGNATURE",
+                "documentSha256": document.sha256_checksum,
                 "checkedAt": now.isoformat(),
+                **({"imageVerification": img_ver} if isinstance(img_ver, dict) else {}),
             }
             WorkflowEvent.objects.create(
                 application=application, event="document.credential_signature_checked", request_id=job.request_id,
                 details={"document_id": str(document.pk), "status": credential["status"],
                          "reason": credential["reason"], "issuer": credential.get("issuer")},
             )
+        elif isinstance(img_ver, dict):
+            existing = current.credential_check or {}
+            current.credential_check = {
+                "status": existing.get("status", "REVIEW_REQUIRED"),
+                "reason": existing.get("reason", img_ver.get("status", "IMAGE_CHECK")),
+                **existing,
+                "imageVerification": img_ver,
+            }
         application.save(update_fields=["updated_at"])
     current.finished_at = now
     current.save(update_fields=["state", "reason", "pages", "credential_check", "classification", "finished_at",

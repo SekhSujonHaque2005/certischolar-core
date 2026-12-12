@@ -168,6 +168,13 @@ class Document(models.Model):
         }
         if include_internal and available:
             data["rawOcrText"] = self.raw_ocr_text
+            try:
+                ocr_row = self.ocr
+            except DocumentOCR.DoesNotExist:
+                ocr_row = None
+            if ocr_row and isinstance(ocr_row.credential_check, dict):
+                if img_ver := ocr_row.credential_check.get("imageVerification"):
+                    data["imageVerification"] = img_ver
         return data
 
     def __str__(self) -> str:

@@ -384,6 +384,8 @@ def account_onboarding(request):
     ) or local_onboarding_ocr_fallback(raw, mime, doc_type=doc_type, declared_profile=declared_ctx)
 
     ai_ver = ocr_data.get("aiVerification") or {}
+    image_ver = ocr_data.get("imageVerification") or {}
+    image_suspicious = image_ver.get("status") == "SUSPICIOUS"
     extracted = ai_ver.get("extractedFields") or {}
     consistency = ai_ver.get("consistencyStatus") or "NEEDS_REVIEW"
     profile_delta = 0.55 if consistency == "MISMATCH_DETECTED" else (0.2 if consistency == "NEEDS_REVIEW" and not extracted else 0.0)
@@ -398,7 +400,7 @@ def account_onboarding(request):
         "submission_velocity_24h": recent_sub,
         "ocr_confidence": ocr_data.get("aggregateConfidence", 0.75),
         "has_digital_signature": (ocr_data.get("credential") or {}).get("status") == "SIGNATURE_VALID",
-        "doc_type_mismatch": consistency == "MISMATCH_DETECTED",
+        "doc_type_mismatch": consistency == "MISMATCH_DETECTED" or image_suspicious,
         "onboarding_profile_delta": profile_delta,
         "account_age_hours": age_hours,
         "prior_rejections": 1 if onboarding.rejection_reason else 0,

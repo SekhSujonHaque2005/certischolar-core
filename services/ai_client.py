@@ -414,6 +414,13 @@ def local_onboarding_ocr_fallback(
         "aggregateConfidence": conf,
         "enginesUsed": ["local-fallback"],
         "credential": {"status": "REVIEW_REQUIRED", "reason": "REMOTE_SPACE_OFFLINE" if mime_type == "application/pdf" else "IMAGE_NEEDS_SOURCE_CHECK"},
+        "imageVerification": {
+            "status": "NEEDS_REVIEW" if mime_type != "application/pdf" else "TEXT_ONLY",
+            "imagesInspected": 1 if mime_type != "application/pdf" else 0,
+            "visualIntegrity": "UNVERIFIED",
+            "alerts": [],
+            "summary": summary,
+        },
         "aiVerification": {
             "provider": "local-fallback",
             "model": "structural-v2",
