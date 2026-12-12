@@ -6,7 +6,9 @@ import base64
 import io
 import json
 import logging
+import os
 import re
+import time
 from urllib import error as urlerror
 from urllib import request as urlrequest
 
@@ -14,6 +16,9 @@ from django.conf import settings
 
 LOGGER = logging.getLogger(__name__)
 HF_API_URL = "https://router.huggingface.co/v1/chat/completions"
+GEMINI_DIRECT_MODELS = ("gemini-2.5-flash", "gemini-flash-latest", "gemini-3-flash-preview")
+
+_SPACE_CIRCUIT: dict[str, float] = {}
 
 DEFAULT_DRAFT_TEMPLATES = {
     "profile_bio": "Dedicated academic participant maintaining verified credentials for CertiScholar scholarship evaluation.",
@@ -38,19 +43,97 @@ DEFAULT_DRAFT_TEMPLATES = {
 }
 
 
-def _headers() -> dict[str, str]:
+def _headers(*, include_hf_auth: bool = False) -> dict[str, str]:
     headers = {"Accept": "application/json", "User-Agent": "CertiScholar-Core/1.0"}
     if secret := getattr(settings, "AI_SERVICE_SECRET", ""):
         headers["X-AI-Service-Secret"] = secret
-    base = getattr(settings, "AI_SPACE_URL", "")
-    if ".hf.space" in base and (hf_token := getattr(settings, "HF_API_TOKEN", "")):
-        headers["Authorization"] = f"Bearer {hf_token}"
+    if include_hf_auth:
+        base = getattr(settings, "AI_SPACE_URL", "")
+        if ".hf.space" in base and (hf_token := getattr(settings, "HF_API_TOKEN", "")):
+            headers["Authorization"] = f"Bearer {hf_token}"
     return headers
 
 
 def _valid_base_url(raw: str) -> str:
     url = (raw or "").strip().rstrip("/")
-    return url if url.startswith(("http://", "https://")) else ""
+    if not url.startswith(("http://", "https://")):
+        return ""
+    if match := re.fullmatch(r"https?://huggingface\.co/spaces/([A-Za-z0-9._-]+)/([A-Za-z0-9._-]+)", url):
+        owner = match.group(1).lower().replace("_", "-")
+        space = match.group(2).lower().replace("_", "-")
+        return f"https://{owner}-{space}.hf.space"
+    return url
+
+
+def _space_circuit_open(base: str) -> bool:
+    if getattr(settings, "TESTING", False):
+        return False
+    return time.monotonic() < _SPACE_CIRCUIT.get(base, 0.0)
+
+
+def _trip_space_circuit(base: str, seconds: float = 20.0) -> None:
+    if not getattr(settings, "TESTING", False):
+        _SPACE_CIRCUIT[base] = time.monotonic() + seconds
+
+
+def _space_post(
+    base: str,
+    path: str,
+    *,
+    body: bytes,
+    content_type: str,
+    timeout: int,
+    log_tag: str,
+) -> dict | None:
+    if _space_circuit_open(base):
+        return None
+    private_space = os.getenv("HF_SPACE_PRIVATE", "").strip().lower() in {"1", "true", "yes"}
+    include_hf_auth = private_space and ".hf.space" in base and bool(getattr(settings, "HF_API_TOKEN", ""))
+    max_attempts = 2
+    for attempt in range(max_attempts):
+        req = urlrequest.Request(
+            f"{base}{path}",
+            data=body,
+            headers={**_headers(include_hf_auth=include_hf_auth), "Content-Type": content_type},
+            method="POST",
+        )
+        try:
+            with urlrequest.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8")
+                _SPACE_CIRCUIT.pop(base, None)
+                return json.loads(raw) if raw else {}
+        except urlerror.HTTPError as exc:
+            detail = ""
+            try:
+                detail = exc.read(300).decode("utf-8", errors="ignore")
+            except Exception:
+                pass
+            is_secret_err = "Invalid AI service secret" in detail
+            if (
+                exc.code in {401, 403}
+                and ".hf.space" in base
+                and not include_hf_auth
+                and not is_secret_err
+                and getattr(settings, "HF_API_TOKEN", "")
+                and attempt + 1 < max_attempts
+            ):
+                include_hf_auth = True
+                continue
+            if exc.code in {502, 503, 504} and attempt + 1 < max_attempts:
+                time.sleep(0.35)
+                continue
+            LOGGER.warning("%s status=%s detail=%s", log_tag, exc.code, detail[:120].replace("\n", " "))
+            if exc.code in {401, 403, 500, 502, 503, 504}:
+                _trip_space_circuit(base)
+            return None
+        except Exception as exc:
+            if attempt + 1 < max_attempts:
+                time.sleep(0.25)
+                continue
+            LOGGER.warning("%s error=%s", log_tag, type(exc).__name__)
+            _trip_space_circuit(base)
+            return None
+    return None
 
 
 def analyze_document_remote(
@@ -88,18 +171,14 @@ def analyze_document_remote(
     )
     parts.append(f"--{boundary}--\r\n".encode("utf-8"))
     body = b"".join(parts)
-    try:
-        req = urlrequest.Request(
-            f"{base}/api/ocr-verify",
-            data=body,
-            headers={**_headers(), "Content-Type": f"multipart/form-data; boundary={boundary}"},
-            method="POST",
-        )
-        with urlrequest.urlopen(req, timeout=45) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except Exception as exc:
-        LOGGER.warning("ai_space_ocr_fallback error=%s", type(exc).__name__)
-        return None
+    return _space_post(
+        base,
+        "/api/ocr-verify",
+        body=body,
+        content_type=f"multipart/form-data; boundary={boundary}",
+        timeout=28,
+        log_tag="ai_space_ocr_fallback",
+    )
 
 
 def _to_float(val) -> float | None:
@@ -171,7 +250,7 @@ def _direct_vision_ocr(
     )
     encoded = base64.b64encode(data).decode("ascii")
     if gemini_key and mime_type in {"image/png", "image/jpeg", "image/webp", "application/pdf"}:
-        for model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+        for model in GEMINI_DIRECT_MODELS:
             try:
                 _, parsed = _post_json(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}",
@@ -180,7 +259,7 @@ def _direct_vision_ocr(
                         "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 420, "temperature": 0.1},
                     },
                     {},
-                    timeout=25,
+                    timeout=12,
                 )
                 parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
                 raw = "".join(p.get("text", "") for p in parts if isinstance(p, dict))
@@ -209,6 +288,10 @@ def _direct_vision_ocr(
                         "consistencyStatus": _check_local_consistency(merged, declared_profile),
                     },
                 }
+            except urlerror.HTTPError as exc:
+                LOGGER.warning("core_direct_gemini_vision_failed model=%s status=%s", model, exc.code)
+                if exc.code in {401, 403, 429}:
+                    break
             except Exception as exc:
                 LOGGER.warning("core_direct_gemini_vision_failed model=%s error=%s", model, type(exc).__name__)
 
@@ -230,7 +313,7 @@ def _direct_vision_ocr(
                     "temperature": 0.1,
                 },
                 {"Authorization": f"Bearer {hf_token}"},
-                timeout=25,
+                timeout=12,
             )
             content = ((parsed.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
             vision_fields = json.loads(re.sub(r"^```(?:json)?|```$", "", content, flags=re.M).strip())
@@ -342,60 +425,78 @@ def score_risk(payload: dict) -> dict:
     """Call certischolar-ai /api/risk-score, or fall back to calibrated dynamic scoring."""
     base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
-        try:
-            req = urlrequest.Request(
-                f"{base}/api/risk-score",
-                data=json.dumps(payload).encode("utf-8"),
-                headers={**_headers(), "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urlrequest.urlopen(req, timeout=15) as resp:
-                return json.loads(resp.read().decode("utf-8"))
-        except Exception as exc:
-            LOGGER.warning("ai_space_risk_fallback error=%s", type(exc).__name__)
+        if remote := _space_post(
+            base,
+            "/api/risk-score",
+            body=json.dumps(payload).encode("utf-8"),
+            content_type="application/json",
+            timeout=10,
+            log_tag="ai_space_risk_fallback",
+        ):
+            return remote
 
     conf = float(payload.get("ocr_confidence") if payload.get("ocr_confidence") is not None else 0.9)
     signed = bool(payload.get("has_digital_signature"))
-    score = 3 if signed and conf >= 0.85 else max(4, round((1.0 - min(0.95, conf)) * 32))
-    factors = []
     pct_c = payload.get("claimed_percentage")
     pct_o = payload.get("ocr_percentage")
-    if pct_c is not None and pct_o is not None and abs(float(pct_c) - float(pct_o)) > 2.5:
-        score += 34
-        factors.append({"code": "PERCENTAGE_MISMATCH", "label": "Claimed percentage differs from OCR value", "impact": "HIGH"})
     inc_c = payload.get("claimed_income")
     inc_o = payload.get("ocr_income")
-    if inc_c is not None and inc_o is not None and abs(float(inc_c) - float(inc_o)) > max(25000, float(inc_c) * 0.25):
-        score += 30
-        factors.append({"code": "INCOME_DELTA", "label": "Declared income differs significantly from OCR income", "impact": "HIGH"})
-    if payload.get("duplicate_checksum"):
-        score += 42
-        factors.append({"code": "DUPLICATE_DOCUMENT_SHA", "label": "Duplicate checksum found across accounts", "impact": "CRITICAL"})
-    if payload.get("doc_type_mismatch"):
-        score += 24
-        factors.append({"code": "DOCUMENT_TYPE_MISMATCH", "label": "Document classification mismatch", "impact": "HIGH"})
-    if float(payload.get("onboarding_profile_delta") or 0.0) >= 0.4:
-        score += 14
-        factors.append({"code": "ONBOARDING_PROFILE_DELTA", "label": "Declared onboarding details diverge from ID document", "impact": "MEDIUM"})
     velocity = int(payload.get("submission_velocity_24h") or 0)
-    if velocity >= 3:
-        score += 14
-        factors.append({"code": "HIGH_SUBMISSION_VELOCITY", "label": f"{velocity} submissions within 24 hours", "impact": "MEDIUM"})
     prior_rej = int(payload.get("prior_rejections") or 0)
-    if prior_rej >= 1:
-        score += min(24, 12 * prior_rej)
-        factors.append({"code": "PRIOR_REJECTIONS", "label": f"{prior_rej} prior verification rejection(s)", "impact": "MEDIUM"})
-    if conf < 0.72:
-        score += max(10, round((0.75 - conf) * 35))
-        factors.append({"code": "LOW_OCR_CONFIDENCE", "label": f"Low OCR confidence ({conf:.2f})", "impact": "MEDIUM"})
+    prof_delta = float(payload.get("onboarding_profile_delta") or 0.0)
     age_hours = float(payload.get("account_age_hours") if payload.get("account_age_hours") is not None else 720.0)
-    if age_hours < 24 and not signed:
-        score += 6
-        factors.append({"code": "NEW_ACCOUNT_UNSIGNED", "label": "Newly registered account with unsigned proof", "impact": "LOW"})
+
+    has_ocr_numbers = pct_o is not None or inc_o is not None
+    # Distinguish pure OCR unavailability (no extracted fields and no fraud flags) from suspicious mismatch.
+    pure_unextracted = (
+        not has_ocr_numbers
+        and not payload.get("duplicate_checksum")
+        and not payload.get("doc_type_mismatch")
+        and prof_delta < 0.4
+        and prior_rej == 0
+        and velocity < 3
+    )
+
+    factors = []
+    if pure_unextracted:
+        score = 18 if age_hours < 24 and not signed else 14
+        factors.append({"code": "OCR_PENDING_REVIEW", "label": "Automated OCR incomplete; queued for manual Admin review", "impact": "LOW"})
+        if age_hours < 24 and not signed:
+            factors.append({"code": "NEW_ACCOUNT_UNSIGNED", "label": "Newly registered account with unsigned proof", "impact": "LOW"})
+    else:
+        score = 3 if signed and conf >= 0.85 else max(4, round((1.0 - min(0.95, conf)) * 32))
+        if pct_c is not None and pct_o is not None and abs(float(pct_c) - float(pct_o)) > 2.5:
+            score += 34
+            factors.append({"code": "PERCENTAGE_MISMATCH", "label": "Claimed percentage differs from OCR value", "impact": "HIGH"})
+        if inc_c is not None and inc_o is not None and abs(float(inc_c) - float(inc_o)) > max(25000, float(inc_c) * 0.25):
+            score += 30
+            factors.append({"code": "INCOME_DELTA", "label": "Declared income differs significantly from OCR income", "impact": "HIGH"})
+        if payload.get("duplicate_checksum"):
+            score += 42
+            factors.append({"code": "DUPLICATE_DOCUMENT_SHA", "label": "Duplicate checksum found across accounts", "impact": "CRITICAL"})
+        if payload.get("doc_type_mismatch"):
+            score += 24
+            factors.append({"code": "DOCUMENT_TYPE_MISMATCH", "label": "Document classification mismatch", "impact": "HIGH"})
+        if prof_delta >= 0.4:
+            score += 14
+            factors.append({"code": "ONBOARDING_PROFILE_DELTA", "label": "Declared onboarding details diverge from ID document", "impact": "MEDIUM"})
+        if velocity >= 3:
+            score += 14
+            factors.append({"code": "HIGH_SUBMISSION_VELOCITY", "label": f"{velocity} submissions within 24 hours", "impact": "MEDIUM"})
+        if prior_rej >= 1:
+            score += min(24, 12 * prior_rej)
+            factors.append({"code": "PRIOR_REJECTIONS", "label": f"{prior_rej} prior verification rejection(s)", "impact": "MEDIUM"})
+        if conf < 0.72:
+            score += max(10, round((0.75 - conf) * 35))
+            factors.append({"code": "LOW_OCR_CONFIDENCE", "label": f"Low OCR confidence ({conf:.2f})", "impact": "MEDIUM"})
+        if age_hours < 24 and not signed:
+            score += 6
+            factors.append({"code": "NEW_ACCOUNT_UNSIGNED", "label": "Newly registered account with unsigned proof", "impact": "LOW"})
+        if not factors:
+            factors.append({"code": "CLEAN_PROFILE_MATCH", "label": "Declared fields align cleanly with evidence", "impact": "LOW"})
+
     score = max(0, min(100, int(score)))
     level = "CRITICAL" if score >= 80 else "HIGH" if score >= 55 else "MEDIUM" if score >= 30 else "LOW"
-    if not factors:
-        factors.append({"code": "CLEAN_PROFILE_MATCH", "label": "Declared fields align cleanly with evidence", "impact": "LOW"})
     return {"riskScore": score, "riskLevel": level, "modelVersion": "deterministic-fallback-v2", "riskFactors": factors}
 
 
@@ -443,21 +544,18 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
     strip_md = task not in RICH_LIST_TASKS
     base = _valid_base_url(getattr(settings, "AI_SPACE_URL", ""))
     if base:
-        try:
-            req = urlrequest.Request(
-                f"{base}/api/ai/assist",
-                data=json.dumps({"task": task, "context": ctx}).encode("utf-8"),
-                headers={**_headers(), "Content-Type": "application/json"},
-                method="POST",
-            )
-            with urlrequest.urlopen(req, timeout=25) as resp:
-                parsed = json.loads(resp.read().decode("utf-8"))
-                if isinstance(parsed, dict) and parsed.get("text"):
-                    parsed["text"] = _clean_ai_text(parsed["text"], strip_markdown=strip_md)
-                    if parsed["text"]:
-                        return parsed
-        except Exception as exc:
-            LOGGER.warning("ai_space_assist_fallback error=%s", type(exc).__name__)
+        parsed = _space_post(
+            base,
+            "/api/ai/assist",
+            body=json.dumps({"task": task, "context": ctx}).encode("utf-8"),
+            content_type="application/json",
+            timeout=14,
+            log_tag="ai_space_assist_fallback",
+        )
+        if isinstance(parsed, dict) and parsed.get("text"):
+            parsed["text"] = _clean_ai_text(parsed["text"], strip_markdown=strip_md)
+            if parsed["text"]:
+                return parsed
 
     groq_key = (getattr(settings, "GROQ_API_KEY", "") or "").strip()
     title = str(ctx.get("schemeTitle") or ctx.get("title") or "CertiScholar Program")
@@ -502,7 +600,7 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
 
     gemini_key = (getattr(settings, "GEMINI_API_KEY", "") or "").strip()
     if gemini_key:
-        for model in ("gemini-3-flash-preview", "gemini-flash-latest"):
+        for model in GEMINI_DIRECT_MODELS:
             try:
                 req = urlrequest.Request(
                     f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={gemini_key}",
@@ -514,12 +612,16 @@ def draft_text_with_ai(task: str, context: dict | None = None) -> dict:
                     headers={"Content-Type": "application/json", "User-Agent": "CertiScholar-Core/1.0"},
                     method="POST",
                 )
-                with urlrequest.urlopen(req, timeout=25) as resp:
+                with urlrequest.urlopen(req, timeout=12) as resp:
                     parsed = json.loads(resp.read().decode("utf-8"))
                     parts = ((parsed.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
                     text = _clean_ai_text(" ".join(p.get("text", "") for p in parts if isinstance(p, dict)), strip_markdown=strip_md)
                     if text:
                         return {"text": text, "provider": "gemini", "model": model, "task": task}
+            except urlerror.HTTPError as exc:
+                LOGGER.warning("direct_gemini_assist_fallback model=%s status=%s", model, exc.code)
+                if exc.code in {401, 403, 429}:
+                    break
             except Exception as exc:
                 LOGGER.warning("direct_gemini_assist_fallback model=%s error=%s", model, type(exc).__name__)
 

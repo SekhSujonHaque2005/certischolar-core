@@ -128,10 +128,17 @@ def test_onboarding_verification_gate_ocr_and_admin_approval(client):
     assert EmailOutbox.objects.filter(to_email=student.email, template_name="onboarding_approved").exists()
 
     # Verify fallback OCR confidence & risk scores are dynamic (not hardcoded 78% / 8)
-    from services.ai_client import local_onboarding_ocr_fallback, score_risk
+    from services.ai_client import _headers, _valid_base_url, local_onboarding_ocr_fallback, score_risk
+    assert _valid_base_url("https://huggingface.co/spaces/sujon2005/certischolar-ai/") == "https://sujon2005-certischolar-ai.hf.space"
+    with override_settings(AI_SPACE_URL="https://sujon2005-certischolar-ai.hf.space", HF_API_TOKEN="hf_bad", AI_SERVICE_SECRET="sec"):
+        hdrs = _headers()
+        assert hdrs["X-AI-Service-Secret"] == "sec"
+        assert "Authorization" not in hdrs
     with override_settings(AI_SPACE_URL="", GEMINI_API_KEY="", HF_API_TOKEN=""):
         img_ocr = local_onboarding_ocr_fallback(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32, "image/png", doc_type="STUDENT_ID")
         assert img_ocr["aggregateConfidence"] < 0.5
+        offline_clean = score_risk({"claimed_percentage": 88.5, "ocr_confidence": 0.25, "account_age_hours": 1.0})
+        assert offline_clean["riskLevel"] == "LOW" and offline_clean["riskScore"] < 30
         low_risk = score_risk({"claimed_percentage": 88.5, "ocr_percentage": 88.5, "ocr_confidence": 0.92, "has_digital_signature": True})
         high_risk = score_risk({"claimed_percentage": 95.0, "ocr_percentage": 62.0, "ocr_confidence": 0.45, "duplicate_checksum": True})
         assert high_risk["riskScore"] > low_risk["riskScore"] + 40
